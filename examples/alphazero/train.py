@@ -42,8 +42,11 @@ from pgx.backgammon import (
     BackgammonFullTurnStrategy,
     SimpleBackgammonEvaluator,
     SimpleBackgammonEvaluatorConfig,
+    ACTION_MOVE_LENGTH,
     ACTION_TOTAL_LENGTH,
     NOOP_ACTION_IDX,
+    _action_is_noop,
+    _move,
     _arr_legal_action_mask,
     _arr_legal_action_mask_details,
     _arr_make_new_boards,
@@ -109,6 +112,19 @@ class Config(BaseModel):
     num_layers: int = 12      # aka residual blocks
     resnet_v2: bool = True
     num_value_channels: int = 1
+    # True: the 6-channel value head emits logits of the outcome distribution
+    # [W3 W2 W1 L1 L2 L3] (softmax cross-entropy, the opponent's view reverses
+    # the channels), so softmax(v) . utilities is the expected equity in points.
+    # False (legacy checkpoints): tanh outputs regressed with L2 to signed
+    # targets, which compresses the read-out equity ~5-6x.
+    value_logits: bool = False
+
+    @field_validator("value_logits")
+    @classmethod
+    def _check_value_logits(cls, v, info):
+        if v and info.data.get("num_value_channels") != 6:
+            raise ValueError("value_logits requires num_value_channels=6")
+        return v
     model_dtype: str = "bfloat16"
     # selfplay params
     selfplay_batch_size: int = 128
@@ -165,20 +181,10 @@ class Config(BaseModel):
     # training params
     training_batch_size: int = 128
     learning_rate: float = 0.001
-    td_lambda: float = 0.9        # reduce this to 0.75 as training advances, 0.0 is pure temporal differencing (learning from value estimate diffs during the game), 1.0 is pure monte carlo sampling (learning only from terminal states at the end of the game)
-    # TD-leaf-style search-consistency auxiliary loss: at every move node the
-    # value prediction is regressed toward the strategy's search value (the max
-    # candidate equity of the current turn's lookahead).  0 disables it.
-    search_value_weight: float = 0.0
-
-    @field_validator("search_value_weight")
-    @classmethod
-    def _check_search_value_weight(cls, v, info):
-        # the MCTS collection path reports no search values (all zero), so the
-        # auxiliary loss would be meaningless there
-        if v and info.data.get("train_policy_network"):
-            raise ValueError("search_value_weight requires train_policy_network=False")
-        return v
+    # TD(lambda) between consecutive bootstrap points (every step on the MCTS
+    # path, every turn end on the strategy path): 0.0 is pure temporal
+    # differencing, 1.0 is pure monte carlo (the game's actual outcome)
+    td_lambda: float = 0.9
     # eval params
     eval_interval: int = 1
     load_checkpoint_path: str = ""
@@ -428,15 +434,26 @@ def make_recurrent_fn(value_to_scalar_fn, forward, env, config):
 
 
 class SelfplayOutput(NamedTuple):
+    # the observation the losses train on: the pre-move state on the MCTS path,
+    # the afterstate (board after the move, mover's perspective) on the
+    # strategy path, where afterstates are what the strategy scores
     obs: jnp.ndarray
     reward: jnp.ndarray
     terminated: jnp.ndarray
     action_weights: jnp.ndarray
     discount: jnp.ndarray
     is_chance_node: jnp.ndarray
-    value: jnp.ndarray
+    value: jnp.ndarray  # raw value head output at obs
     is_turn_end: jnp.ndarray
-    search_value: jnp.ndarray
+
+
+def _afterstate_board(state, action):
+    """Board after `action` from the mover's perspective, before the turn-change
+    flip: exactly the board the lookahead strategy scores for that move.  Rolls
+    and passes leave the board unchanged."""
+    is_move = (action < ACTION_MOVE_LENGTH) & ~_action_is_noop(action)
+    moved = jax.vmap(_move)(state._board, action)
+    return jnp.where(is_move[:, jnp.newaxis], moved, state._board)
 
 
 def strategy_action_and_weights(state, key, strategy, config, eval_cls, temperature):
@@ -444,8 +461,7 @@ def strategy_action_and_weights(state, key, strategy, config, eval_cls, temperat
     Sample actions and policy weights for a batch of states using a backgammon
     lookahead strategy.  Also returns each game's search value: the strategy's
     deepest equity estimate at this node (max over candidate equities, 0 at
-    chance or must-pass nodes) - the target of the TD-leaf-style auxiliary
-    value loss when search_value_weight > 0.
+    chance or must-pass nodes).
 
     Chance nodes (start of a turn, dice not yet rolled) are sampled from the
     chance logits so rolls follow the true dice probabilities.  At no-move
@@ -527,16 +543,15 @@ def make_selfplay_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
             key1, key2 = jax.random.split(key)
             observation = state.observation
 
-            (logits, value), _ = forward.apply(
-                model_config.model_params, model_config.model_state, state.observation, is_eval=True
-            )
-            if logits is None:
-                logits = jnp.zeros((state.observation.shape[0], env.num_actions), dtype=jnp.float32)
-            value_scalar = value_to_scalar_fn(value)
-
             chance_logits = state.get_chance_logits()
             is_chance_node = state.has_chance_logits(chance_logits)
             if config.train_policy_network:
+                (logits, value), _ = forward.apply(
+                    model_config.model_params, model_config.model_state, observation, is_eval=True
+                )
+                if logits is None:
+                    logits = jnp.zeros((observation.shape[0], env.num_actions), dtype=jnp.float32)
+                value_scalar = value_to_scalar_fn(value)
                 # if chance logits are available (meaning upcoming action is stochastic) use those instead
                 logits = state.get_normal_or_chance_logits(logits, chance_logits)
 
@@ -554,17 +569,20 @@ def make_selfplay_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
                 )
                 action = policy_output.action
                 action_weights = policy_output.action_weights
-                search_value = jnp.zeros_like(value_scalar)
             else:
-                action, action_weights, is_chance_node, search_value = strategy_action_and_weights(
+                action, action_weights, is_chance_node, _ = strategy_action_and_weights(
                     state, key1, strategy, model_config, eval_cls, game_temperatures
+                )
+                observation = jax.vmap(_make_observation)(_afterstate_board(state, action))
+                (_, value), _ = forward.apply(
+                    model_config.model_params, model_config.model_state, observation, is_eval=True
                 )
 
             actor = state.current_player
             keys = jax.random.split(key2, batch_size)
             previous_player = state.current_player
             state = jax.vmap(auto_reset(env.step, custom_init_fn))(state, action, keys)
-            discount = jnp.where(previous_player == state.current_player, 1.0, -1.0) * jnp.ones_like(value_scalar)
+            discount = jnp.where(previous_player == state.current_player, 1.0, -1.0) * jnp.ones((batch_size,))
             discount = jnp.where(state.terminated, 0.0, discount)
 
             is_turn_end = (previous_player != state.current_player) | state.terminated
@@ -578,7 +596,6 @@ def make_selfplay_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
                 is_chance_node=is_chance_node,
                 value=value,
                 is_turn_end=is_turn_end,
-                search_value=search_value,
             )
 
         rng_key, sub_key = jax.random.split(rng_key)
@@ -684,10 +701,20 @@ class Sample(NamedTuple):
     mask: jnp.ndarray
     is_chance_node: jnp.ndarray
     is_turn_end: jnp.ndarray
-    search_value: jnp.ndarray
 
 
 def make_compute_loss_input_fn(reward_transform_fn, config):
+    lam = config.td_lambda
+
+    def to_mover(x, discount):
+        """Carry a value from the next step's mover to this step's mover:
+        discount is +1 (same player), -1 (turn change) or 0 (terminal)."""
+        if config.value_logits:
+            # outcome distribution: the opponent's view reverses the channels
+            flipped = jnp.where((discount < 0)[..., jnp.newaxis], x[..., ::-1], x)
+            return flipped * jnp.abs(discount)[..., jnp.newaxis]
+        return x * discount[..., jnp.newaxis]
+
     @jax.pmap
     def compute_loss_input(data: SelfplayOutput) -> Sample:
         batch_size = config.selfplay_batch_size // jax.device_count()
@@ -695,25 +722,33 @@ def make_compute_loss_input_fn(reward_transform_fn, config):
         # So when we compute value loss, we need to mask it
         value_mask = jnp.cumsum(data.terminated[::-1, :], axis=0)[::-1, :] >= 1
 
-        # Compute value target
-        value_next = jnp.concatenate([data.value[1:], jnp.zeros_like(data.value[:1])], axis=0)
-
         rewards_transformed = jax.vmap(reward_transform_fn)(data.reward)
+        predictions = data.value.astype(jnp.float32)
+        if config.value_logits:
+            predictions = jax.nn.softmax(predictions, axis=-1)
+        # bootstrap points: every step on the MCTS path (state values), turn
+        # ends on the strategy path (afterstate values: the board the mover
+        # leaves for the opponent)
+        if config.train_policy_network:
+            is_point = jnp.ones_like(data.terminated)
+        else:
+            is_point = data.is_turn_end
+            # the afterstate of a winning move is the final board: its value is
+            # the outcome itself
+            predictions = jnp.where(data.terminated[..., jnp.newaxis], rewards_transformed, predictions)
 
-        def body_fn(carry, i):
-            ix = config.max_num_steps - i - 1
-            # use value stabilization with temporal differencing targets
-            v = rewards_transformed[ix] + data.discount[ix][..., jnp.newaxis] * (
-                (1.0 - config.td_lambda) * value_next[ix] + config.td_lambda * carry
-            )
-            return v, v
+        def body_fn(carry, ix):
+            # carry: lambda-return and prediction of the next bootstrap point,
+            # from the perspective of the mover at step ix + 1
+            ret, pred = (to_mover(x, data.discount[ix]) for x in carry)
+            point = is_point[ix][..., jnp.newaxis]
+            ret = jnp.where(point, (1.0 - lam) * pred + lam * ret, ret) + rewards_transformed[ix]
+            pred = jnp.where(point, predictions[ix], pred)
+            return (ret, pred), ret
 
-        _, value_tgt = jax.lax.scan(
-            body_fn,
-            jnp.zeros((batch_size, config.num_value_channels)),
-            jnp.arange(config.max_num_steps),
-        )
-        value_tgt = value_tgt[::-1, :, :]
+        zeros = jnp.zeros((batch_size, config.num_value_channels))
+        _, value_tgt = jax.lax.scan(body_fn, (zeros, zeros), jnp.arange(config.max_num_steps)[::-1])
+        value_tgt = value_tgt[::-1]
 
         masked_weights = jnp.where(data.is_chance_node[..., jnp.newaxis], 0.0, data.action_weights)
 
@@ -724,12 +759,8 @@ def make_compute_loss_input_fn(reward_transform_fn, config):
             mask=value_mask,
             is_chance_node=data.is_chance_node,
             is_turn_end=data.is_turn_end,
-            search_value=data.search_value,
         )
     return compute_loss_input
-
-
-
 
 
 def make_loss_fn(forward, value_to_scalar_fn, env, config):
@@ -747,26 +778,17 @@ def make_loss_fn(forward, value_to_scalar_fn, env, config):
         else:
             policy_loss = jnp.float32(0.0)
 
-        value_loss = optax.l2_loss(value, samples.value_tgt)
+        if config.value_logits:
+            value_loss = optax.softmax_cross_entropy(value.astype(jnp.float32), samples.value_tgt)
+        else:
+            value_loss = optax.l2_loss(value, samples.value_tgt).mean(axis=-1)
         v_mask = samples.mask
         v_mask = jnp.where(samples.is_chance_node, 0.0, v_mask)  # do not count chance nodes in value loss
         if config.values_nodes_at_turn_end:
             v_mask = jnp.where(samples.is_turn_end, v_mask, 0.0)
-        value_loss = jnp.mean(value_loss * v_mask[..., jnp.newaxis])
+        value_loss = jnp.mean(value_loss * v_mask)
 
-        # TD-leaf-style search-consistency auxiliary loss: regress the value
-        # prediction toward the strategy's search value at this node (the max
-        # candidate equity of the current turn's lookahead).  Unlike the main
-        # value loss this is NOT restricted to turn-end nodes - mid-turn states
-        # are exactly the boards the strategy scores when picking moves, so
-        # this term trains the decision function on its own inputs.
-        pred_scalar = value_to_scalar_fn(value)
-        search_loss = optax.l2_loss(pred_scalar, samples.search_value)
-        s_mask = jnp.where(samples.is_chance_node, 0.0, samples.mask)
-        search_loss = jnp.mean(search_loss * s_mask)
-
-        total = policy_loss + value_loss + config.search_value_weight * search_loss
-        return total, (model_state, policy_loss, value_loss, search_loss)
+        return policy_loss + value_loss, (model_state, policy_loss, value_loss)
     return loss_fn
 
 
@@ -774,14 +796,14 @@ def make_train_fn(optimizer, loss_fn):
     @partial(jax.pmap, axis_name="i")
     def train(model, opt_state, data: Sample):
         model_params, model_state = model
-        grads, (model_state, policy_loss, value_loss, search_loss) = jax.grad(loss_fn, has_aux=True)(
+        grads, (model_state, policy_loss, value_loss) = jax.grad(loss_fn, has_aux=True)(
             model_params, model_state, data
         )
         grads = jax.lax.pmean(grads, axis_name="i")
         updates, opt_state = optimizer.update(grads, opt_state)
         model_params = optax.apply_updates(model_params, updates)
         model = (model_params, model_state)
-        return model, opt_state, policy_loss, value_loss, search_loss
+        return model, opt_state, policy_loss, value_loss
     return train
 
 
@@ -896,7 +918,14 @@ def main_selfplay():
         # of the run resumed from weights ..._00028.pkl)
         # 2026-09-05, iter 0: first schedule after the flat-head fix (the old
         #   scalar temperature=0.1 made sampling noise dominate selfplay)
-        temperature_schedule=[(0.40, 0.001), (0.30, 0.01), (0.20, 0.1), (0.10, 0.5)],
+        # temperature_schedule=[(0.40, 0.001), (0.30, 0.01), (0.20, 0.1), (0.10, 0.5)],
+        # 2026-12-18, iter 0: temperatures divide the strategy's equities,
+        #   which the compressed tanh head reported at ~1/7 scale: measured on
+        #   it102, T=0.1 and T=0.5 picked the best move only 43% / 39% of the
+        #   time (0.09 / 0.10 equity lost per move), so 30% of games were
+        #   near-random.  With value_logits equities are in points; 0.5 is
+        #   dropped and 0.1 now costs about what 0.01 did before.
+        temperature_schedule=[(0.40, 0.001), (0.40, 0.01), (0.20, 0.1)],
         # warmup corridors: half argmax, quarters at 0.01 / 0.1 (the
         # uniform-random half is separate, via sval_random_prob)
         sval_temperature_schedule=[(0.5, 0.0), (0.25, 0.01), (0.25, 0.1)],
@@ -909,21 +938,20 @@ def main_selfplay():
         # 20-iteration-old champions (plateau)
         # 2026-09-07, iter 0 (resume from it232): ladder 3e-4 -> 1e-4 ->
         #   3e-5 at iterations 40 / 80 (= steps 40960 / 81920).  The ladder
-        # run's it100 beats it233 0.586 +/- 0.085 in the full-turn
-        # tournament, so the descent is kept.
+        #   run's it102 vs it233: 0.506 over 761 tournament games - no gain.
         # 2026-09-08, iter 0 (resume from ladder-run it100): continue the
         #   final stage at 3e-5
         learning_rate_schedule=[(0, 3e-5)],
         # --- objective history -------------------------------------------
-        # td_lambda 0.9: original runs - 90% of each target was the net's own
-        #   bootstrap, value_loss floored at ~0.0004 (self-consistent, little
-        #   external signal)
-        # 2026-09-08, iter 0: nudge 1 - td_lambda 1.0 (pure Monte Carlo: every
-        #   position trains on its game's actual outcome) + nudge 2 - the
-        #   TD-leaf-style search-consistency auxiliary loss (value head
-        #   regressed to the strategy's search value each move)
+        # td_lambda 0.9 per env step (~0.71 per turn): original runs
+        # 2026-09-09, iter 0: td_lambda 1.0 + a search-consistency auxiliary
+        #   loss (since removed) - parity with the pre-change it102
+        # 2026-12-18, iter 0 (resume from ladder-run it102): the value head is
+        #   trained on afterstates (the boards the strategy scores) instead of
+        #   the board before the last die, and emits outcome logits
+        #   (value_logits) instead of compressed signed tanh values
         td_lambda=1.0,
-        search_value_weight=1.0,
+        value_logits=True,
         load_checkpoint_path='checkpoints/selfplay_20260907_15:12:49_00100.pkl',
     )
     if jax.process_index() == 0:
@@ -963,6 +991,7 @@ def main_selfplay():
             resnet_v2=config.resnet_v2,
             train_policy_network=config.train_policy_network,
             num_value_channels=config.num_value_channels,
+            value_tanh=not config.value_logits,
             dtype=target_dtype,
         )
         policy_out, value_out = net(x, is_training=not is_eval, test_local_stats=False)
@@ -1176,16 +1205,14 @@ def main_selfplay():
         if jax.process_index() == 0:
             print('  starting training...')
         # Training
-        policy_losses, value_losses, search_losses = [], [], []
+        policy_losses, value_losses = [], []
         for i in range(num_updates):
             minibatch: Sample = jax.tree_util.tree_map(lambda x: x[i], minibatches)
-            model, opt_state, policy_loss, value_loss, search_loss = train(model, opt_state, minibatch)
+            model, opt_state, policy_loss, value_loss = train(model, opt_state, minibatch)
             policy_losses.append(policy_loss.mean().item())
             value_losses.append(value_loss.mean().item())
-            search_losses.append(search_loss.mean().item())
         policy_loss = sum(policy_losses) / len(policy_losses)
         value_loss = sum(value_losses) / len(value_losses)
-        search_loss = sum(search_losses) / len(search_losses)
 
         et = time.time()
         hours += (et - st) / 3600
@@ -1193,7 +1220,6 @@ def main_selfplay():
             {
                 "train/policy_loss": policy_loss,
                 "train/value_loss": value_loss,
-                "train/search_loss": search_loss,
                 "hours": hours,
                 "frames": frames,
             }

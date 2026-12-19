@@ -179,6 +179,8 @@ def load_model(path: str, env, dtype=jnp.bfloat16) -> Model:
     num_layers = int(cfg.get("num_layers", 12))
     resnet_v2 = bool(cfg.get("resnet_v2", True))
     num_value_channels = int(cfg.get("num_value_channels", 1))
+    # legacy checkpoints (no key) have a tanh value head
+    value_logits = bool(cfg.get("value_logits", False))
 
     def forward_fn(x, is_eval=False):
         net = AZNet(
@@ -190,12 +192,13 @@ def load_model(path: str, env, dtype=jnp.bfloat16) -> Model:
             # built so checkpoints without one also load
             train_policy_network=False,
             num_value_channels=num_value_channels,
+            value_tanh=not value_logits,
             dtype=dtype,
         )
         return net(x, is_training=not is_eval, test_local_stats=False)
 
     forward = hk.without_apply_rng(hk.transform_with_state(forward_fn))
-    arch = (num_channels, num_layers, resnet_v2, num_value_channels, str(dtype))
+    arch = (num_channels, num_layers, resnet_v2, num_value_channels, value_logits, str(dtype))
     return Model(path, iteration, params, bn_state, forward, num_value_channels, arch)
 
 

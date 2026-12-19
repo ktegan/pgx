@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import jax
+import pytest
 import jax.numpy as jnp
 import haiku as hk
 import mctx
@@ -165,7 +166,6 @@ def test_td_lambda_targets_propagate_through_rolls_and_turns():
         is_chance_node=jnp.zeros((1, max_num_steps, B), dtype=jnp.bool_),
         value=jnp.tile(jnp.array([0.5, 0.3, 0.2, 0.1])[None, :, None, None], (1, 1, B, 1)),
         is_turn_end=jnp.zeros((1, max_num_steps, B), dtype=jnp.bool_),
-        search_value=jnp.zeros((1, max_num_steps, B)),
     )
     sample = compute_loss_input(data)
     # v3 = r3 = 1.0
@@ -276,85 +276,86 @@ def test_search_value_semantics():
     )
 
 
-def test_search_loss_regresses_prediction_to_search_value():
-    """The TD-leaf-style auxiliary loss must pull the value prediction toward
-    the strategy's search value when weighted, while the outcome-only loss
-    (weight 0) pulls it toward the (zero) terminal target instead."""
+def test_afterstate_board_is_the_board_the_mover_leaves():
+    """_afterstate_board must equal the env's board after the action, seen from
+    the mover's side: unflipped mid-turn and at a win, flipped back after a
+    turn change.  Rolls and passes leave the board unchanged."""
     import numpy
-    import optax
-    from examples.alphazero.train import (
-        SelfplayOutput, make_compute_loss_input_fn, make_loss_fn,
+    from pgx.backgammon import _flip_board
+    from examples.alphazero.train import _afterstate_board
+
+    B, steps = 64, 400
+
+    def body(state, key):
+        k1, k2 = jax.random.split(key)
+        chance_logits = state.get_chance_logits()
+        move = jax.random.categorical(k1, jnp.where(state.legal_action_mask, 0.0, -jnp.inf))
+        roll = jax.random.categorical(k1, chance_logits)
+        action = jnp.where(state.has_chance_logits(chance_logits), roll, move)
+        after = _afterstate_board(state, action)
+        nxt = jax.vmap(env.step)(state, action, jax.random.split(k2, B))
+        turned = nxt.current_player != state.current_player
+        expected = jnp.where(turned[:, None], jax.vmap(_flip_board)(nxt._board), nxt._board)
+        live = ~state.terminated
+        return nxt, (after, expected, live, turned & live)
+
+    state = jax.vmap(env.init)(jax.random.split(jax.random.PRNGKey(0), B))
+    _, (after, expected, live, turned) = jax.lax.scan(
+        body, state, jax.random.split(jax.random.PRNGKey(1), steps))
+    live = numpy.asarray(live)
+    assert numpy.asarray(turned).sum() > 100
+    assert (numpy.asarray(after)[live] == numpy.asarray(expected)[live]).all()
+
+
+def _afterstate_game(value_logits_rows):
+    """One game on the strategy path: A moves, A ends the turn, B rolls, B ends
+    the turn, A rolls, A wins a gammon with its next move."""
+    from examples.alphazero.train import SelfplayOutput
+
+    T = 6
+    def col(x, dtype=jnp.float32):
+        return jnp.asarray(x, dtype)[None, :, None]
+    return SelfplayOutput(
+        obs=jnp.zeros((1, T, 1) + OBSERVATION_SHAPE),
+        reward=col([0, 0, 0, 0, 0, 2]),
+        terminated=col([0, 0, 0, 0, 0, 1], jnp.bool_),
+        action_weights=jnp.zeros((1, T, 1, ACTION_TOTAL_LENGTH)),
+        discount=col([1, -1, 1, -1, 1, 0]),
+        is_chance_node=col([0, 0, 1, 0, 1, 0], jnp.bool_),
+        value=jnp.asarray(value_logits_rows, jnp.float32)[None, :, None, :],
+        is_turn_end=col([0, 1, 0, 1, 0, 1], jnp.bool_),
     )
 
-    vts = _value_to_scalar(1)
-    strategy = BackgammonTwoPlyStrategy(env)
-    B = 8
 
-    states = jax.vmap(env.init)(jax.random.split(jax.random.PRNGKey(0), B))
-    _, _, _, search_value = strategy_action_and_weights(
-        states, jax.random.PRNGKey(7), strategy,
-        SimpleBackgammonEvaluatorConfig(),
-        SimpleBackgammonEvaluator, jnp.float32(0.01),
-    )
-    # the handcrafted evaluator's equity at these states is nonzero
-    assert float(jnp.abs(search_value).max()) > 0.1
+def _outcome_channels(r):
+    r = jnp.round(r)
+    return jnp.stack([r == 3, r == 2, r == 1, r == -1, r == -2, r == -3], axis=-1).astype(jnp.float32)
 
-    config = Config(selfplay_batch_size=B, max_num_steps=1, train_policy_network=False,
-                    td_lambda=1.0, num_value_channels=1)
-    sample = make_compute_loss_input_fn(lambda r: r[..., jnp.newaxis], config)(
-        SelfplayOutput(
-            obs=states.observation[jnp.newaxis, jnp.newaxis],
-            reward=jnp.zeros((1, 1, B)),
-            terminated=jnp.ones((1, 1, B), dtype=jnp.bool_),
-            action_weights=jnp.zeros((1, 1, B, ACTION_TOTAL_LENGTH)),
-            discount=jnp.zeros((1, 1, B)),
-            is_chance_node=jnp.zeros((1, 1, B), dtype=jnp.bool_),
-            value=jnp.zeros((1, 1, B, 1)),
-            is_turn_end=jnp.ones((1, 1, B), dtype=jnp.bool_),
-            search_value=search_value[jnp.newaxis, jnp.newaxis, :],
-        )
-    )
 
-    forward = _make_tiny_forward(num_value_channels=1, train_policy=False)
+def test_afterstate_logit_targets_reverse_channels_across_turns():
+    """value_logits targets are outcome distributions from the mover's side:
+    a turn change reverses the channels (A's gammon win is B's gammon loss),
+    and with lambda < 1 each turn end bootstraps from the next turn end's
+    afterstate prediction."""
+    import numpy
+    from examples.alphazero.train import make_compute_loss_input_fn
 
-    def predict(p, bn):
-        (_, v), _ = forward.apply(p, bn, states.observation, is_eval=True)
-        return numpy.asarray(vts(v))
+    q3 = numpy.array([0.05, 0.10, 0.35, 0.30, 0.15, 0.05])  # B's afterstate prediction
+    logits = numpy.zeros((6, 6))
+    logits[3] = numpy.log(q3)
+    W2, L2 = numpy.eye(6)[1], numpy.eye(6)[4]
 
-    params0, bn0 = forward.init(jax.random.PRNGKey(11), states.observation)
-    pred_before = predict(params0, bn0)
+    for lam, expected_t1 in ((1.0, W2), (0.5, 0.5 * q3[::-1] + 0.5 * W2)):
+        config = Config(selfplay_batch_size=1, max_num_steps=6, num_value_channels=6,
+                        value_logits=True, train_policy_network=False, td_lambda=lam)
+        tgt = numpy.asarray(make_compute_loss_input_fn(_outcome_channels, config)(
+            _afterstate_game(logits)).value_tgt)[0, :, 0]
+        assert numpy.allclose(tgt[5], W2), tgt[5]
+        assert numpy.allclose(tgt[3], L2), tgt[3]
+        assert numpy.allclose(tgt[1], expected_t1, atol=1e-6), (lam, tgt[1])
+        assert numpy.allclose(tgt[[1, 3, 5]].sum(-1), 1.0) and (tgt >= 0).all()
 
-    def run(weight, steps=30, lr=0.05):
-        cfg = Config(selfplay_batch_size=B, max_num_steps=1, train_policy_network=False,
-                     td_lambda=1.0, num_value_channels=1, search_value_weight=weight)
-        loss_fn = make_loss_fn(forward, vts, env, cfg)
-        # flatten the (device, T, B, ...) layout the same way the main loop does
-        flat = jax.tree_util.tree_map(lambda x: x.reshape((-1, *x.shape[3:])), sample)
-        optimizer = optax.adam(lr)
-        opt_state = optimizer.init(params0)
-        params = params0
-        model_state = bn0
-        for _ in range(steps):
-            grads, (model_state, _, _, _) = jax.grad(loss_fn, has_aux=True)(
-                params, model_state, flat)
-            updates, opt_state = optimizer.update(grads, opt_state)
-            params = optax.apply_updates(params, updates)
-        return predict(params, model_state)
 
-    pred_w0 = run(0.0)
-    pred_w10 = run(10.0)
-    sv = numpy.asarray(search_value)
-
-    # weight 0: only the outcome loss acts, pulling toward the zero target
-    assert numpy.abs(pred_w0).mean() < numpy.abs(pred_before).mean(), (
-        "weight 0: prediction should move toward the outcome target 0")
-    # strong weight: the prediction moves toward the search values (all
-    # positive here) much further than the outcome-only run does; the tiny
-    # net saturates below large targets, so compare against the w0 run
-    # rather than asking to reach the target exactly
-    assert numpy.mean(pred_w10) - numpy.mean(pred_w0) > 0.5, (
-        f"weight 10: prediction should move toward the search value "
-        f"(got mean {numpy.mean(pred_w10):.3f} vs {numpy.mean(pred_w0):.4f}, "
-        f"targets mean {numpy.mean(sv):.3f})")
-    assert numpy.abs(pred_w10 - sv).mean() < numpy.abs(pred_w0 - sv).mean(), (
-        "weight 10: prediction should end up closer to the search value than the outcome-only run")
+def test_value_logits_requires_six_channels():
+    with pytest.raises(ValueError):
+        Config(num_value_channels=1, value_logits=True)

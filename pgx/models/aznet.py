@@ -54,6 +54,7 @@ class AZNet(hk.Module):
         resnet_v2: bool = True,
         train_policy_network: bool = True,
         num_value_channels: int = 1,
+        value_tanh: bool = True,   # False: the value head emits raw logits
         dtype=jnp.float32,
         name="az_net",
      ):
@@ -66,6 +67,7 @@ class AZNet(hk.Module):
          self.resnet_v2 = resnet_v2
          self.train_policy_network = train_policy_network
          self.num_value_channels = num_value_channels
+         self.value_tanh = value_tanh
          self.dtype = dtype
          self.resnet_cls = BlockV2 if resnet_v2 else BlockV1
 
@@ -104,6 +106,7 @@ class AZNet(hk.Module):
         v = hk.Linear(self.num_channels)(v)
         v = jax.nn.relu(v)
         v = hk.Linear(self.num_value_channels)(v)
-        v = jnp.tanh(v)
+        if self.value_tanh:
+            v = jnp.tanh(v)
 
         return logits, v
