@@ -72,6 +72,23 @@ except Exception:
 devices = jax.local_devices()
 num_devices = len(devices)
 
+# utility of each outcome channel [W3 W2 W1 L1 L2 L3] of a 6-channel value head
+MONEY_UTILITIES = (3.0, 2.0, 1.0, -1.0, -2.0, -3.0)      # cubeless money: gammons 2, backgammons 3
+ONE_POINT_UTILITIES = (1.0, 1.0, 1.0, -1.0, -1.0, -1.0)  # 1-point match: every win counts the same
+
+
+def reward_transform(rewards_current):
+    """Game rewards (+-1/2/3 points) -> one-hot outcome channels [W3 W2 W1 L1 L2 L3]
+    (all zeros for a reward of 0)."""
+    rewards_current = jnp.round(rewards_current)
+    term_ch0 = jnp.where(rewards_current == 3, 1.0, 0.0)
+    term_ch1 = jnp.where(rewards_current == 2, 1.0, 0.0)
+    term_ch2 = jnp.where(rewards_current == 1, 1.0, 0.0)
+    term_ch3 = jnp.where(rewards_current == -1, 1.0, 0.0)
+    term_ch4 = jnp.where(rewards_current == -2, 1.0, 0.0)
+    term_ch5 = jnp.where(rewards_current == -3, 1.0, 0.0)
+    return jnp.stack([term_ch0, term_ch1, term_ch2, term_ch3, term_ch4, term_ch5], axis=-1)
+
 
 # possible things to try: Regret Matching
 
@@ -118,6 +135,9 @@ class Config(BaseModel):
     # False (legacy checkpoints): tanh outputs regressed with L2 to signed
     # targets, which compresses the read-out equity ~5-6x.
     value_logits: bool = False
+    # utility of each outcome channel, used to pick moves (the value head still
+    # learns all six outcomes): MONEY_UTILITIES, ONE_POINT_UTILITIES or any other
+    outcome_utilities: Tuple[float, float, float, float, float, float] = MONEY_UTILITIES
 
     @field_validator("value_logits")
     @classmethod
@@ -432,6 +452,7 @@ def make_recurrent_fn(value_to_scalar_fn, forward, env, config):
         discount = jnp.where(previous_player == current_player, 1.0, -1.0) * jnp.ones_like(value)
         discount = jnp.where(state.terminated, 0.0, discount)
         rewards = state.rewards[jnp.arange(state.rewards.shape[0]), previous_player]
+        rewards = reward_transform(rewards) @ jnp.array(config.outcome_utilities, dtype=jnp.float32)
         # NOTE: values_nodes_at_turn_end only selects which nodes the value loss
         # is computed on (see loss_fn); it must never touch the search backup,
         # where a +1 discount is required to propagate values through dice rolls
@@ -973,22 +994,12 @@ def main_selfplay():
     env = pgx.make(config.env_id)
 
 
+    utilities = jnp.array(config.outcome_utilities, dtype=jnp.float32)
+
     # this is specific to backgammon
     def value_to_scalar(value):
         probs = jax.nn.softmax(value, axis=-1)
-        utilities = jnp.array([3.0, 2.0, 1.0, -1.0, -2.0, -3.0], dtype=jnp.float32)
         return jnp.sum(probs * utilities, axis=-1)
-
-    # this is specific to backgammon
-    def reward_transform(rewards_current):
-        rewards_current = jnp.round(rewards_current)
-        term_ch0 = jnp.where(rewards_current == 3, 1.0, 0.0)
-        term_ch1 = jnp.where(rewards_current == 2, 1.0, 0.0)
-        term_ch2 = jnp.where(rewards_current == 1, 1.0, 0.0)
-        term_ch3 = jnp.where(rewards_current == -1, 1.0, 0.0)
-        term_ch4 = jnp.where(rewards_current == -2, 1.0, 0.0)
-        term_ch5 = jnp.where(rewards_current == -3, 1.0, 0.0)
-        return jnp.stack([term_ch0, term_ch1, term_ch2, term_ch3, term_ch4, term_ch5], axis=-1)
 
     target_dtype = jnp.float32
     if config.model_dtype == "float16":

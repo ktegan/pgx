@@ -359,3 +359,16 @@ def test_afterstate_logit_targets_reverse_channels_across_turns():
 def test_value_logits_requires_six_channels():
     with pytest.raises(ValueError):
         Config(num_value_channels=1, value_logits=True)
+
+
+def test_outcome_utilities_score_the_value_head():
+    from examples.alphazero.eval import make_value_to_scalar
+    from examples.alphazero.train import ONE_POINT_UTILITIES
+    big = 30.0  # logit that puts ~all probability on one outcome channel
+    win_gammon = jnp.array([[0.0, big, 0.0, 0.0, 0.0, 0.0]])
+    win_single = jnp.array([[0.0, 0.0, big, 0.0, 0.0, 0.0]])
+    money = make_value_to_scalar(6)
+    one_point = make_value_to_scalar(6, ONE_POINT_UTILITIES)
+    assert jnp.allclose(money(win_gammon), 2.0)
+    assert jnp.allclose(one_point(win_gammon), one_point(win_single))
+    assert jnp.allclose(one_point(win_single), 1.0)

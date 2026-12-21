@@ -69,7 +69,6 @@ from pgx.backgammon import (
 )
 
 NEG = jnp.finfo(jnp.float32).min
-UTILITIES = jnp.array([3.0, 2.0, 1.0, -1.0, -2.0, -3.0], dtype=jnp.float32)
 
 
 @struct.dataclass
@@ -85,12 +84,18 @@ class NNConfig:
     two_ply_top_k: int = struct.field(pytree_node=False, default=0)
 
 
-def make_value_to_scalar(num_value_channels: int):
-    """Turn the value head output into a scalar equity from the mover's perspective."""
+def make_value_to_scalar(num_value_channels: int, utilities=None):
+    """Turn the value head output into a scalar equity from the mover's
+    perspective; a 6-channel head is scored with `utilities` per outcome
+    channel (default MONEY_UTILITIES, see train.py)."""
+    from examples.alphazero.train import MONEY_UTILITIES
+
     if num_value_channels == 6:
+        utilities = jnp.array(MONEY_UTILITIES if utilities is None else utilities, dtype=jnp.float32)
+
         def value_to_scalar(value):
             probs = jax.nn.softmax(value.astype(jnp.float32), axis=-1)
-            return jnp.sum(probs * UTILITIES, axis=-1)
+            return jnp.sum(probs * utilities, axis=-1)
         return value_to_scalar
 
     def value_to_scalar(value):
@@ -101,7 +106,7 @@ def make_value_to_scalar(num_value_channels: int):
 class Model:
     """A loaded checkpoint: params + the haiku forward built from its own config."""
 
-    def __init__(self, path, iteration, params, bn_state, forward, num_value_channels, arch):
+    def __init__(self, path, iteration, params, bn_state, forward, num_value_channels, arch, utilities=None):
         self.path = path
         self.iteration = iteration
         self.params = params
@@ -109,7 +114,7 @@ class Model:
         self.forward = forward
         self.num_value_channels = num_value_channels
         self.arch = arch
-        self.value_to_scalar = make_value_to_scalar(num_value_channels)
+        self.value_to_scalar = make_value_to_scalar(num_value_channels, utilities)
 
     @property
     def name(self):
@@ -144,7 +149,7 @@ def make_nn_evaluator_cls(model: Model):
     return NeuralBackgammonEvaluator
 
 
-def load_model(path: str, env, dtype=jnp.bfloat16) -> Model:
+def load_model(path: str, env, dtype=jnp.bfloat16, utilities=None) -> Model:
     with open(path, "rb") as f:
         data = pickle.load(f)
     if isinstance(data, dict) and "model" in data:
@@ -199,7 +204,7 @@ def load_model(path: str, env, dtype=jnp.bfloat16) -> Model:
 
     forward = hk.without_apply_rng(hk.transform_with_state(forward_fn))
     arch = (num_channels, num_layers, resnet_v2, num_value_channels, value_logits, str(dtype))
-    return Model(path, iteration, params, bn_state, forward, num_value_channels, arch)
+    return Model(path, iteration, params, bn_state, forward, num_value_channels, arch, utilities)
 
 
 def _iteration_of(path: str) -> int:
