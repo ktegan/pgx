@@ -21,7 +21,7 @@ import datetime
 import os
 import pickle
 import time
-from functools import partial
+from functools import lru_cache, partial
 from typing import NamedTuple, ClassVar, Optional, List, Tuple
 
 import haiku as hk
@@ -268,10 +268,16 @@ def _generate_back_game_board():
     return board
 
 
-def gen_and_select_boards(rng_key, env, strategy, min_steps, max_steps, count, selection_fn):
-    # per-jit-chunk game count: the fullturn strategy expands each game to up
-    # to 3060 deduplicated boards, so 8192 games per chunk OOMs the GPU
-    batch_size = 1024
+# per-jit-chunk game count: the fullturn strategy expands each game to up
+# to 3060 deduplicated boards, so 8192 games per chunk OOMs the GPU
+GEN_BOARDS_BATCH_SIZE = 1024
+
+
+@lru_cache(maxsize=None)
+def _make_run_steps(env, strategy, selection_fn):
+    """Jitted game generator, built once per (env, strategy, selection_fn) so
+    that each iteration's pool generation reuses the compiled search."""
+    batch_size = GEN_BOARDS_BATCH_SIZE
     # scalar handcrafted config: every game shares the same weights, and the
     # strategies handle scalar configs directly (no per-game broadcast needed)
     evaluator_config = SimpleBackgammonEvaluatorConfig()
@@ -304,6 +310,11 @@ def gen_and_select_boards(rng_key, env, strategy, min_steps, max_steps, count, s
         mask = jax.vmap(selection_fn)(final_state._board)
         return final_state._board, mask
 
+    return run_steps
+
+
+def gen_and_select_boards(rng_key, env, strategy, min_steps, max_steps, count, selection_fn):
+    run_steps = _make_run_steps(env, strategy, selection_fn)
     collected = []
     while True:
         rng_key, subkey = jax.random.split(rng_key)
@@ -327,29 +338,31 @@ def gen_and_select_boards(rng_key, env, strategy, min_steps, max_steps, count, s
     return jnp.array(all_collected[:count], dtype=BOARD_DTYPE)
 
 
-def collect_blitz_boards(rng_key, env, strategy, min_steps, max_steps, count):
-    def selection_fn(board):
-        made_points_mask = board[BOARD_LENGTH - HOME_BOARD_LENGTH : BOARD_LENGTH] >= 2
-        made_points_count = made_points_mask.sum()
-        return made_points_count >= 3
+def _is_blitz_board(board):
+    made_points_mask = board[BOARD_LENGTH - HOME_BOARD_LENGTH : BOARD_LENGTH] >= 2
+    made_points_count = made_points_mask.sum()
+    return made_points_count >= 3
 
-    return gen_and_select_boards(rng_key, env, strategy, min_steps, max_steps, count, selection_fn)
+
+def collect_blitz_boards(rng_key, env, strategy, min_steps, max_steps, count):
+    return gen_and_select_boards(rng_key, env, strategy, min_steps, max_steps, count, _is_blitz_board)
+
+
+def _is_race_board(board):
+    no_contact = _is_no_contact(board)
+    no_born_off = (board[OFF_IDX] == 0) & (board[OFF_IDX + 1] == 0)
+
+    white_checkers = jnp.where(board[HOME_BOARD_LENGTH:BOARD_LENGTH] < 0, -board[HOME_BOARD_LENGTH:BOARD_LENGTH], 0)
+    white_ok = white_checkers.sum() >= 2
+
+    black_checkers = jnp.where(board[0:BOARD_LENGTH - HOME_BOARD_LENGTH] > 0, board[0:BOARD_LENGTH - HOME_BOARD_LENGTH], 0)
+    black_ok = black_checkers.sum() >= 2
+
+    return no_contact & no_born_off & white_ok & black_ok
 
 
 def collect_race_boards(rng_key, env, strategy, num_moves, count):
-    def selection_fn(board):
-        no_contact = _is_no_contact(board)
-        no_born_off = (board[OFF_IDX] == 0) & (board[OFF_IDX + 1] == 0)
-
-        white_checkers = jnp.where(board[HOME_BOARD_LENGTH:BOARD_LENGTH] < 0, -board[HOME_BOARD_LENGTH:BOARD_LENGTH], 0)
-        white_ok = white_checkers.sum() >= 2
-
-        black_checkers = jnp.where(board[0:BOARD_LENGTH - HOME_BOARD_LENGTH] > 0, board[0:BOARD_LENGTH - HOME_BOARD_LENGTH], 0)
-        black_ok = black_checkers.sum() >= 2
-
-        return no_contact & no_born_off & white_ok & black_ok
-
-    return gen_and_select_boards(rng_key, env, strategy, num_moves, num_moves, count, selection_fn)
+    return gen_and_select_boards(rng_key, env, strategy, num_moves, num_moves, count, _is_race_board)
 
 
 def generate_positions_pool(rng_key, env, strategy, config):

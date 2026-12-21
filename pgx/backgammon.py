@@ -116,6 +116,7 @@ HASH_WEIGHTS_2 = jnp.array([
     827391823, 918273911, 283719283, 192837123, 723192831,
     381928371, 938102931, 481920391
 ], dtype=jnp.int32)
+ILLEGAL_HASH = jnp.iinfo(jnp.int32).max  # dedup sort key for illegal boards
 
 
 def _action_is_noop(action):
@@ -670,41 +671,36 @@ def _arr_is_action_legal(board_arr: Array, action:Array) -> Array:
 
 def _deduplicate_boards(boards: Array, legal: Array, first_move: Array, limit: int) -> Tuple[Array, Array, Array]:
     """
-    Deduplicates a set of board states of shape (N, 28) with legality mask (N,),
-    returning exactly `limit` unique legal boards of shape (limit, 28), unique_legal mask (limit,),
-    and unique_first_move indices (limit,).  We use ~legal as the primary key when sorting (last in
-    the tuple) so that legal boards (0) sort before illegal ones.
+    Deduplicates boards of shape (N, 28) with legality mask (N,), returning exactly `limit` unique
+    legal boards (limit, 28), their mask (limit,) and first move indices (limit,), padded with
+    0 boards / -1 moves.  Of identical boards the one with the lowest input index is kept.
+
+    Only hashes and indices are sorted and boards are compared by two independent 32-bit
+    projection hashes; whole boards are gathered just for the `limit` survivors, which keeps
+    accelerators (TPU especially) away from large row gathers and scatters.
     """
-    assert boards.ndim in (1, 2), f'board must be a single board or a batch of boards, shape {boards.shape}'
+    assert boards.ndim == 2, f'boards must have shape (N, {ALL_GAME_POSITIONS}), got {boards.shape}'
     assert boards.shape[-1] == ALL_GAME_POSITIONS, f'board last dimension must be {ALL_GAME_POSITIONS}, shape {boards.shape}'
+    assert limit <= boards.shape[0], f'limit {limit} exceeds {boards.shape[0]} candidates'
 
-    # Sort lexicographically using 2 independent random 32-bit projection hashes.
-    hash1 = (boards.astype(jnp.int32) * HASH_WEIGHTS_1).sum(axis=-1)
-    hash2 = (boards.astype(jnp.int32) * HASH_WEIGHTS_2).sum(axis=-1)
-    sort_keys = (hash1, hash2, (~legal).astype(jnp.int32))
-    sort_idx = jnp.lexsort(sort_keys)
+    # Illegal boards get the largest hashes so they sort last; stable, so equal boards keep input order.
+    hash1 = jnp.where(legal, (boards.astype(jnp.int32) * HASH_WEIGHTS_1).sum(axis=-1), ILLEGAL_HASH)
+    hash2 = jnp.where(legal, (boards.astype(jnp.int32) * HASH_WEIGHTS_2).sum(axis=-1), ILLEGAL_HASH)
+    index = jnp.arange(boards.shape[0], dtype=jnp.int32)
+    hash2_s, hash1_s, index_s = jax.lax.sort((hash2, hash1, index), num_keys=2, is_stable=True)
 
-    sorted_boards = boards[sort_idx]
-    sorted_legal = legal[sort_idx]
-    sorted_first_move = first_move[sort_idx]
-
-    # Find duplicates (identical at all board positions)
-    is_duplicate = (sorted_boards[1:] == sorted_boards[:-1]).all(axis=-1)
+    is_duplicate = (hash1_s[1:] == hash1_s[:-1]) & (hash2_s[1:] == hash2_s[:-1])
     is_duplicate = jnp.pad(is_duplicate, (1, 0), constant_values=False)
+    is_illegal = (hash1_s == ILLEGAL_HASH) & (hash2_s == ILLEGAL_HASH)
+    drop = (is_illegal | is_duplicate).astype(jnp.int32)
 
-    is_unique_legal = sorted_legal & (~is_duplicate)
+    # Move the survivors to the front (keeping their order) and take `limit` of them.
+    drop_s, keep_index = jax.lax.sort((drop, index_s), num_keys=1, is_stable=True)
+    unique_legal = drop_s[:limit] == 0
+    keep_index = keep_index[:limit]
 
-    gather_idx = jnp.nonzero(is_unique_legal, size=limit, fill_value=-1)[0]
-    safe_gather_idx = jnp.where(gather_idx == -1, 0, gather_idx)
-
-    unique_boards = sorted_boards[safe_gather_idx]
-    unique_boards = jnp.where(gather_idx[:, jnp.newaxis] == -1, BOARD_DTYPE(0), unique_boards)
-
-    unique_legal = (gather_idx != -1)
-
-    unique_first_move = sorted_first_move[safe_gather_idx]
-    unique_first_move = jnp.where(gather_idx == -1, -1, unique_first_move)
-
+    unique_boards = jnp.where(unique_legal[:, jnp.newaxis], boards[keep_index], BOARD_DTYPE(0))
+    unique_first_move = jnp.where(unique_legal, first_move[keep_index], -1)
     return unique_boards, unique_legal, unique_first_move
 
 
@@ -1204,16 +1200,20 @@ def _evaluate_boards(boards: Array, mask: Array, evaluator, micro_batch_size: Op
             dummy_state = State(_board=single_board[jnp.newaxis, :], observation=obs[jnp.newaxis, ...])
             return evaluator.eval(dummy_state, idx=idx)[0]
 
-        indices, selected_equities = chunked_map(
+        _, selected_equities = chunked_map(
             eval_single,
             (flat_boards, jnp.arange(N)),
             mask.reshape((-1,)),
             chunk_size=chunk_size
         )
-        # chunked_map returns one result per selected row (compacted order);
-        # scatter them back to their original flat positions.  Unselected
-        # entries stay 0 and are masked to -inf below.
-        flat_equities = jnp.zeros(N, dtype=selected_equities.dtype).at[indices].set(selected_equities)
+        # chunked_map returns the selected rows' results first, in ascending row
+        # order: the stable partition `order` below.  Sorting by `order` undoes it
+        # (sorts are much faster than gathers on TPU).  Unselected entries are
+        # masked to -inf below.
+        flat_mask = mask.reshape((-1,))
+        _, order = jax.lax.sort(((~flat_mask).astype(jnp.int32), jnp.arange(N, dtype=jnp.int32)),
+                                num_keys=1, is_stable=True)
+        _, flat_equities = jax.lax.sort((order, selected_equities), num_keys=1)
         equities = flat_equities.reshape(orig_shape)
         return jnp.where(mask, equities, jnp.finfo(equities.dtype).min)
 

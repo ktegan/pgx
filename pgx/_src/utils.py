@@ -70,7 +70,11 @@ def chunked_map(func:Callable,
     # pad the selection input (simple 1D array)
     padded_selection          = jnp.pad(selection, pad_width=(0, padding_needed), mode='constant', constant_values=0)
     num_chunks                = padded_data_len // chunk_size
-    selection_indices,        = jnp.nonzero(padded_selection, size=padded_data_len, fill_value=N)
+    # Stable sort compaction (selected first, in order); much faster than nonzero's scatter on TPU.
+    unselected, selection_indices = jax.lax.sort(
+        ((padded_selection == 0).astype(jnp.int32), jnp.arange(padded_data_len, dtype=jnp.int32)),
+        num_keys=1, is_stable=True)
+    selection_indices         = jnp.where(unselected == 0, selection_indices, N)
     chunked_selection_indices = selection_indices.reshape(num_chunks, chunk_size)
 
     # because data could be an Array, tuple or PyTree we use tree_map to chunk underlying Arrays in input data
