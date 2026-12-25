@@ -36,7 +36,9 @@ from omegaconf import OmegaConf
 from pgx.experimental import auto_reset
 from pydantic import BaseModel, field_validator, ConfigDict
 
-from pgx.models.aznet import AZNet
+from examples.checkpointing import SECONDS_PER_HOUR, Checkpointer
+from pgx.models.aznet import (AZNet, BACKGAMMON_KERNEL_SHAPE, set_mixed_precision_policy,
+                              squeeze_width1_conv_kernels)
 from pgx.backgammon import (
     BackgammonTwoPlyStrategy,
     BackgammonFullTurnStrategy,
@@ -44,12 +46,16 @@ from pgx.backgammon import (
     SimpleBackgammonEvaluatorConfig,
     ACTION_MOVE_LENGTH,
     ACTION_TOTAL_LENGTH,
+    DICE_ROLL_LOGITS,
+    NUM_DICE_PAIRS,
     NOOP_ACTION_IDX,
     _action_is_noop,
     _move,
     _arr_legal_action_mask,
     _arr_legal_action_mask_details,
     _arr_make_new_boards,
+    _calc_win_score,
+    _change_turn,
     _make_observation,
     _is_no_contact,
     OFF_IDX,
@@ -93,9 +99,6 @@ def reward_transform(rewards_current):
 # possible things to try: Regret Matching
 
 
-SNAPSHOT_ITERS = 4
-
-
 @dataclass
 class NNConfig:
     model_params: Array
@@ -124,6 +127,7 @@ class Config(BaseModel):
     env_id: pgx.EnvId = "backgammon"
     seed: int = 0
     max_num_iters: int = 400
+    max_hours: float = 0.0  # > 0: also stop after this many hours of iterations (wall clock)
     # network params
     num_channels: int = 256   # aka filters
     num_layers: int = 12      # aka residual blocks
@@ -149,6 +153,16 @@ class Config(BaseModel):
     # selfplay params
     selfplay_batch_size: int = 128
     strategy_name: str = "fullturn"   # "two_ply" or "fullturn": move-selection strategy for selfplay and pool generation
+
+    @field_validator("expected_targets")
+    @classmethod
+    def _check_expected_targets(cls, v, info):
+        if v:
+            if not info.data.get("value_logits"):
+                raise ValueError("expected_targets requires value_logits")
+            if v % info.data["training_batch_size"]:
+                raise ValueError("expected_targets must be a multiple of training_batch_size")
+        return v
 
     @field_validator("strategy_name")
     @classmethod
@@ -205,10 +219,46 @@ class Config(BaseModel):
     # path, every turn end on the strategy path): 0.0 is pure temporal
     # differencing, 1.0 is pure monte carlo (the game's actual outcome)
     td_lambda: float = 0.9
+    # > 0: each iteration trains the value head only on this many sampled
+    # turn-end afterstates, with the roll-averaged one-step target (the
+    # opponent's greedy reply to every roll) instead of the TD(lambda)
+    # target; 0 keeps the TD(lambda) targets on every turn end
+    expected_targets: int = 0
+    expected_targets_chunk: int = 16  # afterstates per 21-roll expansion
+    expected_targets_epochs: int = 1  # passes over the expected-target set per iteration
+    # rollout buffer (needs gnubg on PATH): each iteration gnubg grades our
+    # strategy's move at rollout_screened fresh decisions from self-play positions;
+    # where it reports a loss above rollout_min_gnubg_loss, our move and gnubg's are
+    # rolled out by our own network (truncated rollouts, see make_rollout_target_fn)
+    # and the averaged outcome distributions become value targets.  gnubg only picks
+    # positions and candidate moves; the targets are our own.
+    rollout_decisions: int = 0        # decisions rolled out per iteration (0 = off)
+    rollout_screened: int = 1024      # decisions graded by gnubg per iteration
+    rollout_min_gnubg_loss: float = 0.02
+    rollout_screen_plies: int = 2     # gnubg's search depth when grading (0-ply flags are mostly gnubg's own errors)
+    rollout_rounds: int = 2           # opponent turn + our reply, then the value head
+    rollout_trials: int = 256         # rollouts per candidate move
+    rollout_batch: int = 256          # rollouts per jitted chunk
+    rollout_mix: float = 0.15         # buffer share of each iteration's training samples
+    rollout_max_age: int = 20         # iterations a buffer entry stays in training
+    rollout_gnubg_workers: int = 8
+
+    @field_validator("rollout_decisions")
+    @classmethod
+    def _check_rollout_decisions(cls, v, info):
+        if v and not info.data.get("value_logits"):
+            raise ValueError("rollout_decisions requires value_logits")
+        if v and info.data.get("strategy_name") != "fullturn":
+            raise ValueError("rollout_decisions requires the fullturn strategy")
+        return v
     # eval params
     eval_interval: int = 1
     load_checkpoint_path: str = ""
     checkpoint_base_path: str = "checkpoints/selfplay"
+    # a checkpoint every checkpoint_minutes (and at the end); this run keeps its
+    # newest checkpoint_keep_recent and, older than those, the newest of each day
+    checkpoint_minutes: float = 60.0
+    checkpoint_keep_recent: int = 3
     train_policy_network: bool = True
     values_nodes_at_turn_end: bool = False
     sval_max_steps: int = 100
@@ -224,12 +274,14 @@ class Config(BaseModel):
     # chunks win because only ~10-20% of candidate rows are legal, so big
     # chunks evaluate mostly wasted rows (measured 2026-09-05: c=256 is 2.7x
     # faster than c=8192 at the 128-game selfplay batch)
-    micro_batch_size: Optional[int] = 256
+    micro_batch_size: Optional[int] = 128
     # eval matches run 32 games per champion - even smaller chunks win there
     eval_micro_batch_size: int = 128
-    # seed-position pool mix (sums <= 1; the remainder plays the canonical opening)
-    seed_backgame_prob: float = 0.10
-    seed_blitz_prob: float = 0.10
+    # seed-position pool mix (sums <= 1; the remainder plays the canonical opening).
+    # Back games are ~1-2% of positions in games vs gnubg; a few percent of seeds keeps
+    # them covered without skewing training towards them.
+    seed_backgame_prob: float = 0.025
+    seed_blitz_prob: float = 0.025
     seed_race_prob: float = 0.00
     blitz_min_steps: int = 20    # a step is moving one checker and/or re-rolling dice, both players completing a turn usually takes 6 steps
     blitz_max_steps: int = 30
@@ -479,6 +531,7 @@ class SelfplayOutput(NamedTuple):
     is_chance_node: jnp.ndarray
     value: jnp.ndarray  # raw value head output at obs
     is_turn_end: jnp.ndarray
+    board: jnp.ndarray  # board behind obs, mover's perspective
 
 
 def _afterstate_board(state, action):
@@ -515,14 +568,12 @@ def strategy_action_and_weights(state, key, strategy, config, eval_cls, temperat
 
     B = state.observation.shape[0]
     temperature = jnp.asarray(temperature) * jnp.ones((B,))  # scalar or per-game (B,)
-    # mask BEFORE the temperature division: masked candidates hold finfo.min
-    # (finite!), which only overflows to -inf for small temperatures - at
-    # temperature ~1 the mask would stay finite and make illegal candidates
-    # sampleable at no-move nodes
+    # illegal candidates carry the finfo.min marker (finite, so it must be
+    # tested explicitly before the temperature division)
+    legal = candidate_equities > jnp.finfo(jnp.float32).min / 2
     logits = jnp.where(
-        jnp.isfinite(candidate_equities), candidate_equities, jnp.float32(-jnp.inf)
-    ) / jnp.maximum(temperature, 1e-6)[:, jnp.newaxis]
-    has_candidates = jnp.isfinite(logits).any(axis=-1)
+        legal, candidate_equities / jnp.maximum(temperature, 1e-6)[:, jnp.newaxis], -jnp.inf)
+    has_candidates = legal.any(axis=-1)
     game_range = jnp.arange(state.observation.shape[0])
 
     idx = jax.random.categorical(key_move, logits, axis=-1)
@@ -603,11 +654,13 @@ def make_selfplay_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
                 )
                 action = policy_output.action
                 action_weights = policy_output.action_weights
+                board = state._board
             else:
                 action, action_weights, is_chance_node, _ = strategy_action_and_weights(
                     state, key1, strategy, model_config, eval_cls, game_temperatures
                 )
-                observation = jax.vmap(_make_observation)(_afterstate_board(state, action))
+                board = _afterstate_board(state, action)
+                observation = jax.vmap(_make_observation)(board)
                 (_, value), _ = forward.apply(
                     model_config.model_params, model_config.model_state, observation, is_eval=True
                 )
@@ -630,6 +683,7 @@ def make_selfplay_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
                 is_chance_node=is_chance_node,
                 value=value,
                 is_turn_end=is_turn_end,
+                board=board,
             )
 
         rng_key, sub_key = jax.random.split(rng_key)
@@ -712,11 +766,9 @@ def make_selfplay_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
 
                 # Conditionally step only if the game has not reached its specific warmup steps limit
                 should_step = i < limit_steps
-                def leaf_fn(x, y):
-                    mask = should_step.reshape((should_step.shape[0],) + (1,) * (x.ndim - 1))
-                    return jnp.where(mask, x, y)
-
-                state_next = jax.tree_util.tree_map(leaf_fn, next_state, state_carry)
+                state_next = jax.vmap(
+                    lambda step, a, b: jax.tree_util.tree_map(lambda x, y: jnp.where(step, x, y), a, b)
+                )(should_step, next_state, state_carry)
                 return state_next, key_next
 
             state, rng_key = jax.lax.fori_loop(0, max_warmup_steps, sval_body, (state, rng_key))
@@ -735,6 +787,8 @@ class Sample(NamedTuple):
     mask: jnp.ndarray
     is_chance_node: jnp.ndarray
     is_turn_end: jnp.ndarray
+    board: jnp.ndarray
+    terminated: jnp.ndarray
 
 
 def make_compute_loss_input_fn(reward_transform_fn, config):
@@ -793,8 +847,205 @@ def make_compute_loss_input_fn(reward_transform_fn, config):
             mask=value_mask,
             is_chance_node=data.is_chance_node,
             is_turn_end=data.is_turn_end,
+            board=data.board,
+            terminated=data.terminated,
         )
     return compute_loss_input
+
+
+def make_expected_target_fn(forward, env, config, strategy, eval_cls, reward_transform_fn):
+    """21-roll averaged one-step value targets for afterstates.
+
+    For an afterstate (mover's perspective, turn not yet passed) the opponent
+    rolls each of the 21 distinct rolls and replies with the strategy's best
+    full move; the target is the probability-weighted mean of the mover's
+    outcome distribution after each reply: the opponent's afterstate value
+    with its channels reversed, or the outcome when the reply bears off the
+    last checker."""
+    assert hasattr(strategy, "full_turn_details"), "expected targets need the full-turn strategy"
+    roll_p = jnp.exp(DICE_ROLL_LOGITS)  # probability of each of the 21 distinct rolls
+    chunk = config.expected_targets_chunk
+    n_states = chunk * NUM_DICE_PAIRS
+
+    def expand(model_config, boards, key):  # (chunk, 28) -> (chunk, 6)
+        state = jax.vmap(env.init)(jax.random.split(key, chunk))
+        state = jax.vmap(_change_turn)(state.replace(_board=boards), jax.random.split(key, chunk))
+        state = jax.tree_util.tree_map(lambda x: jnp.repeat(x, NUM_DICE_PAIRS, axis=0), state)
+        rolls = jnp.tile(jnp.arange(NUM_DICE_PAIRS), chunk) + ACTION_MOVE_LENGTH
+        state = jax.vmap(env.step)(state, rolls, jax.random.split(key, n_states))
+        reply = strategy.full_turn_details(state, model_config, eval_cls).best_board  # opponent's view
+        (_, v), _ = forward.apply(model_config.model_params, model_config.model_state,
+                                  jax.vmap(_make_observation)(reply), is_eval=True)
+        value = jax.nn.softmax(v.astype(jnp.float32), axis=-1)
+        won = reward_transform_fn(jax.vmap(_calc_win_score)(reply)).astype(jnp.float32)
+        value = jnp.where((reply[:, OFF_IDX] == PLAYER_CHECKERS)[:, jnp.newaxis], won, value)
+        return jnp.einsum("r,crk->ck", roll_p, value[:, ::-1].reshape(chunk, NUM_DICE_PAIRS, -1))  # mover's view
+
+    @jax.jit
+    def expected_targets(model_config, boards, key):  # (n * chunk, 28) -> (n * chunk, 6)
+        boards = boards.reshape(-1, chunk, boards.shape[-1])
+        keys = jax.random.split(key, boards.shape[0])
+        return jax.lax.map(lambda a: expand(model_config, *a), (boards, keys)).reshape(-1, config.num_value_channels)
+
+    return expected_targets
+
+
+def make_rollout_target_fn(forward, env, config, strategy, eval_cls):
+    """Truncated rollouts of afterstates with our own network.
+
+    Each afterstate (mover's perspective, opponent to roll) is played on for
+    config.rollout_rounds rounds (an opponent turn and the mover's reply), both
+    sides playing the strategy's best full move, and the board after the last
+    reply is scored by the value head; a game that ends earlier scores its
+    outcome.  Returns the mover's outcome distribution [W3 .. L3] per rollout.
+    The roll of turn t comes from fold_in(game_key, t), so rollouts that share
+    a game key share their dice."""
+    assert hasattr(strategy, "full_turn_details"), "rollout targets need the full-turn strategy"
+    turns = config.rollout_rounds * env.num_players
+    batch = config.rollout_batch
+
+    def roll_out(model_config, boards, game_keys):  # (batch, 28), (batch, key) -> (batch, 6)
+        def turn(t, carry):
+            board, done, outcome = carry  # board: the last mover's afterstate, its own view
+            state = jax.vmap(env.init)(game_keys)
+            state = jax.vmap(_change_turn)(state.replace(_board=board), game_keys)
+            keys = jax.vmap(jax.random.fold_in)(game_keys, jnp.full(batch, t))
+            roll = jax.vmap(lambda k: jax.random.categorical(k, DICE_ROLL_LOGITS))(keys) + ACTION_MOVE_LENGTH
+            state = jax.vmap(env.step)(state, roll, game_keys)
+            reply = strategy.full_turn_details(state, model_config, eval_cls).best_board  # replier's view
+            won = reward_transform(jax.vmap(_calc_win_score)(reply)).astype(jnp.float32)
+            won = jnp.where(t % env.num_players == 0, won[:, ::-1], won)  # even turns are the opponent's
+            finished = ~done & (reply[:, OFF_IDX] == PLAYER_CHECKERS)
+            outcome = jnp.where(finished[:, jnp.newaxis], won, outcome)
+            return jnp.where(done[:, jnp.newaxis], board, reply), done | finished, outcome
+
+        init = (boards, jnp.zeros(batch, dtype=jnp.bool_), jnp.zeros((batch, config.num_value_channels)))
+        board, done, outcome = jax.lax.fori_loop(0, turns, turn, init)
+        # after an even number of turns the board is the mover's afterstate again
+        (_, v), _ = forward.apply(model_config.model_params, model_config.model_state,
+                                  jax.vmap(_make_observation)(board), is_eval=True)
+        return jnp.where(done[:, jnp.newaxis], outcome, jax.nn.softmax(v.astype(jnp.float32), axis=-1))
+
+    @jax.jit
+    def rollout_targets(model_config, boards, game_keys):  # (n * batch, 28), (n * batch, key)
+        boards = boards.reshape(-1, batch, boards.shape[-1])
+        game_keys = game_keys.reshape(-1, batch, *game_keys.shape[1:])
+        return jax.lax.map(lambda a: roll_out(model_config, *a), (boards, game_keys)).reshape(
+            -1, config.num_value_channels)
+
+    return rollout_targets
+
+
+def make_decision_fn(env, config, strategy, eval_cls):
+    """Afterstates (mover's view) -> the opponent's next decision: the board it
+    moves from (its own view) after a fresh roll, the dice, and the strategy's
+    best full move."""
+    batch = config.rollout_batch
+
+    def decide(model_config, boards, key):
+        keys = jax.random.split(key, batch)
+        state = jax.vmap(env.init)(keys)
+        state = jax.vmap(_change_turn)(state.replace(_board=boards), keys)
+        roll = jax.random.categorical(key, DICE_ROLL_LOGITS, shape=(batch,)) + ACTION_MOVE_LENGTH
+        state = jax.vmap(env.step)(state, roll, keys)
+        best = strategy.full_turn_details(state, model_config, eval_cls).best_board
+        return state._board, state._dice, best
+
+    @jax.jit
+    def decisions(model_config, boards, key):  # (n * batch, 28)
+        boards = boards.reshape(-1, batch, boards.shape[-1])
+        keys = jax.random.split(key, boards.shape[0])
+        out = jax.lax.map(lambda a: decide(model_config, *a), (boards, keys))
+        return jax.tree_util.tree_map(lambda x: x.reshape(-1, *x.shape[2:]), out)
+
+    return decisions
+
+
+class RolloutBuffer:
+    """Afterstates with rollout value targets, each kept for max_age iterations."""
+
+    def __init__(self, max_age):
+        self.max_age = max_age
+        self.boards = numpy.zeros((0, ALL_GAME_POSITIONS), dtype=BOARD_DTYPE)
+        self.targets = numpy.zeros((0, len(MONEY_UTILITIES)), dtype=numpy.float32)
+        self.iteration = numpy.zeros(0, dtype=numpy.int32)
+
+    def add(self, boards, targets, iteration):
+        keep = self.iteration > iteration - self.max_age
+        self.boards = numpy.concatenate([self.boards[keep], boards.astype(BOARD_DTYPE)])
+        self.targets = numpy.concatenate([self.targets[keep], targets.astype(numpy.float32)])
+        self.iteration = numpy.concatenate([self.iteration[keep], numpy.full(len(boards), iteration, numpy.int32)])
+
+    def __len__(self):
+        return len(self.boards)
+
+    def samples(self, n, key, like: "Sample") -> "Sample":
+        """n buffer entries as value-only training samples shaped like `like`'s rows."""
+        pick = numpy.asarray(jax.random.choice(key, len(self), (n,), replace=len(self) < n))
+        boards = self.boards[pick]
+        obs = numpy.asarray(jax.vmap(_make_observation)(jnp.asarray(boards)))
+        return Sample(
+            obs=obs.astype(like.obs.dtype),
+            policy_tgt=numpy.zeros((n, *like.policy_tgt.shape[1:]), like.policy_tgt.dtype),
+            value_tgt=self.targets[pick].astype(like.value_tgt.dtype),
+            mask=numpy.ones(n, like.mask.dtype),
+            is_chance_node=numpy.zeros(n, like.is_chance_node.dtype),
+            is_turn_end=numpy.ones(n, like.is_turn_end.dtype),
+            board=boards.astype(like.board.dtype),
+            terminated=numpy.zeros(n, like.terminated.dtype),
+        )
+
+
+def gnubg_scoring(utilities):
+    """gnubg's scoring that matches our outcome utilities."""
+    scorings = {tuple(MONEY_UTILITIES): "money", tuple(ONE_POINT_UTILITIES): "1point"}
+    if tuple(utilities) not in scorings:
+        raise ValueError(f"no gnubg scoring matches outcome_utilities {utilities}")
+    return scorings[tuple(utilities)]
+
+
+def rollout_buffer_step(samples, model_config, key, iteration, buffer, decisions_fn, rollout_fn, pool, config):
+    """Screen fresh decisions from this iteration's self-play with gnubg, roll out
+    our move and gnubg's at the flagged ones, add the targets to the buffer.
+    Returns log entries."""
+    from examples.gnubg.gnubg_match import Request, to_gnubg, from_gnubg, apply_gnubg_move, DIE_OFFSET
+
+    pick_key, decide_key, choose_key, dice_key = jax.random.split(key, 4)
+    eligible = numpy.flatnonzero(samples.is_turn_end & samples.mask & ~samples.is_chance_node & ~samples.terminated)
+    n = config.rollout_screened
+    pick = numpy.asarray(jax.random.choice(pick_key, eligible, (n,), replace=eligible.size < n))
+    before, dice, ours = (numpy.asarray(x) for x in decisions_fn(model_config, jnp.asarray(samples.board[pick]), decide_key))
+    moved = (ours != before).any(axis=1)
+    idx = numpy.flatnonzero(moved)
+    grades = pool.grade([Request(config.rollout_screen_plies, *(dice[i] + DIE_OFFSET), to_gnubg(before[i]), to_gnubg(ours[i])) for i in idx])
+    loss = numpy.array([vb - vo for _, vb, vo, _ in grades])
+    flagged = idx[loss > config.rollout_min_gnubg_loss]
+    log = {"rollout/screened": int(moved.sum()), "rollout/flagged": int(flagged.size),
+           "rollout/screen_gnubg_loss": float(loss.mean()) if loss.size else 0.0}
+    if not flagged.size:
+        return log
+    chosen = numpy.asarray(jax.random.choice(
+        choose_key, flagged, (min(config.rollout_decisions, flagged.size),), replace=False))
+    move_of = dict(zip(idx, (g[3] for g in grades)))
+    theirs = numpy.stack([from_gnubg(apply_gnubg_move(to_gnubg(before[i]), move_of[i])) for i in chosen])
+    candidates = numpy.concatenate([ours[chosen], theirs])  # (2D, 28): ours, then gnubg's
+    # every candidate gets rollout_trials rollouts; trial t of a decision has the same dice for both moves
+    D, T = len(chosen), config.rollout_trials
+    deal_keys = jax.random.split(dice_key, D * T).reshape(D, T, -1)
+    boards = numpy.repeat(candidates, T, axis=0)
+    keys = jnp.concatenate([deal_keys, deal_keys]).reshape(2 * D * T, -1)
+    pad = (-len(boards)) % config.rollout_batch
+    boards = numpy.concatenate([boards, numpy.repeat(boards[:1], pad, axis=0)])
+    keys = jnp.concatenate([keys, jnp.repeat(keys[:1], pad, axis=0)])
+    outcomes = numpy.asarray(rollout_fn(model_config, jnp.asarray(boards), keys))[:2 * D * T]
+    targets = outcomes.reshape(2 * D, T, -1).mean(axis=1)
+    buffer.add(candidates, targets, iteration)
+    equity = targets @ numpy.asarray(config.outcome_utilities, dtype=numpy.float32)
+    flagged_loss = dict(zip(idx, loss))
+    log.update({"rollout/decisions": D, "rollout/buffer_size": len(buffer),
+                "rollout/gnubg_loss": float(numpy.mean([flagged_loss[i] for i in chosen])),
+                "rollout/diff": float((equity[D:] - equity[:D]).mean())})  # gnubg's move minus ours
+    return log
 
 
 def make_loss_fn(forward, value_to_scalar_fn, env, config):
@@ -854,6 +1105,17 @@ def _sample_action_with_dice(state, key, logits):
 
 
 
+def duplicate_dice(state, action, game_keys, rolls):
+    """Duplicate dice for evaluation: at chance nodes replace `action` with a
+    roll drawn from fold_in(game key, rolls so far), so games that share a key
+    get the same dice sequence whatever moves are played.  Returns the actions
+    and the updated per-game roll counts."""
+    is_chance = state.has_chance_logits_recalc()
+    keys = jax.vmap(jax.random.fold_in)(game_keys, rolls)
+    roll = jax.vmap(lambda k: jax.random.categorical(k, DICE_ROLL_LOGITS))(keys) + ACTION_MOVE_LENGTH
+    return jnp.where(is_chance, roll, action), rolls + is_chance
+
+
 def make_evaluate_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cls):
     """Play current-model vs champion-pool matches with the deployment player:
     the full-turn lookahead strategy driven by each side's own value head, at
@@ -863,13 +1125,16 @@ def make_evaluate_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
     run sequentially via lax.scan (one compiled while_loop, executed k times;
     vmapping the strategy internals explodes the compile).  All sub-matches
     share starting boards and dice sequences, so per-champion win rates are a
-    paired comparison.  At every step both sides' moves are computed with
+    paired comparison.  Within a sub-match games are duplicate: each deal (a
+    starting key and its dice sequence, see duplicate_dice) is played once
+    with the current model in each seat, cancelling most of the dice luck.
+    At every step both sides' moves are computed with
     strategy_action_and_weights and selected per game by whose turn it is;
     the unused call is discarded, costing 2x strategy work but keeping the
     compiled graph static.
 
-    Returns per-game rewards of the current model (player 0), laid out
-    champion-major (k * games_per_champ) per device."""
+    Returns per-game rewards of the current model, laid out champion-major
+    (k * games_per_champ) per device."""
 
     @jax.pmap
     def evaluate(champions, rng_key, model_config: NNConfig):
@@ -886,9 +1151,15 @@ def make_evaluate_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
             micro_batch_size=config.eval_micro_batch_size,
         )
 
+        assert games_per_champ % env.num_players == 0, "duplicate games need one game per seat"
+        num_deals = games_per_champ // env.num_players
         key, subkey = jax.random.split(rng_key)
-        # shared across champions: every sub-match faces identical boards+dice
-        init_keys = jax.random.split(subkey, games_per_champ)
+        # shared across champions: every sub-match faces identical boards+dice;
+        # each deal is played once per seat of the current model
+        deal_keys = jax.random.split(subkey, num_deals)
+        game_keys = jnp.concatenate([deal_keys] * env.num_players)
+        my_pid = jnp.repeat(jnp.arange(env.num_players), num_deals)
+        game_range = jnp.arange(games_per_champ)
 
         def champ_match(champ_params, champ_state):
             champ_cfg = NNConfig(
@@ -896,7 +1167,7 @@ def make_evaluate_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
                 model_state=champ_state,
                 micro_batch_size=config.eval_micro_batch_size,
             )
-            state = jax.vmap(env.init)(init_keys)
+            state = jax.vmap(env.init)(game_keys)
             R = jnp.zeros(games_per_champ)
             terminated = jnp.zeros(games_per_champ, dtype=jnp.bool_)
 
@@ -906,9 +1177,9 @@ def make_evaluate_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
                 return (~carry[1].terminated.all()) & (carry[4] < config.max_num_steps)
 
             def body_fn(carry):
-                key, state, R, terminated, step_i = carry
+                key, state, R, terminated, step_i, rolls = carry
                 key, k_step, k_next = jax.random.split(key, 3)
-                is_my_turn = state.current_player == 0
+                is_my_turn = state.current_player == my_pid
                 my_action, _, _, _ = strategy_action_and_weights(
                     state, k_step, strategy, my_cfg, eval_cls, temperature
                 )
@@ -916,16 +1187,17 @@ def make_evaluate_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
                     state, k_step, strategy, champ_cfg, eval_cls, temperature
                 )
                 action = jnp.where(is_my_turn, my_action, champ_action)
+                action, rolls = duplicate_dice(state, action, game_keys, rolls)
                 step_keys = jax.random.split(k_next, games_per_champ)
                 state = jax.vmap(env.step)(state, action, step_keys)
                 newly = state.terminated & ~terminated
-                R = R + state.rewards[:, 0] * newly
-                return key, state, R, state.terminated, step_i + 1
+                R = R + state.rewards[game_range, my_pid] * newly
+                return key, state, R, state.terminated, step_i + 1, rolls
 
-            _, _, R, _, _ = jax.lax.while_loop(
+            _, _, R, _, _, _ = jax.lax.while_loop(
                 cond,
                 body_fn,
-                (subkey, state, R, terminated, jnp.int32(0)),
+                (subkey, state, R, terminated, jnp.int32(0), jnp.zeros(games_per_champ, dtype=jnp.int32)),
             )
             return R
 
@@ -939,9 +1211,6 @@ def make_evaluate_fn(forward, value_to_scalar_fn, env, config, strategy, eval_cl
 
 
 def main_selfplay():
-    #conf_dict = OmegaConf.from_cli()
-    #load_checkpoint_path='checkpoints/selfplay_20260705_21:11:04_00033.pkl',
-    #max_num_iters=1,
     config = Config(
         train_policy_network=False,
         values_nodes_at_turn_end=True,
@@ -975,7 +1244,17 @@ def main_selfplay():
         #   run's it102 vs it233: 0.506 over 761 tournament games - no gain.
         # 2026-09-08, iter 0 (resume from ladder-run it100): continue the
         #   final stage at 3e-5
-        learning_rate_schedule=[(0, 3e-5)],
+        # learning_rate_schedule=[(0, 3e-5)],
+        # Until 2026-12-19 params and Adam state were bfloat16, which rounds
+        # away updates below half an ulp: of the intended update, about 100%
+        # was applied at 1e-3, 90% at 3e-4, 13% at 1e-4 and 1% at 3e-5, so
+        # the ladder's lower stages barely trained.
+        # 2026-12-19, iter 0 (resume from ladder-run it102): float32 master
+        #   weights (bfloat16 compute), restart at 3e-4 for the new value head
+        # learning_rate_schedule=[(0, 3e-4)],
+        # 2026-12-20, it81 of that run: 1e-4 (0.527 vs 3e-4 over 1024 games);
+        #   3e-5 was no better than 1e-4 at either it79 or the lambda-0.7 it63
+        learning_rate_schedule=[(0, 1e-4)],
         # --- objective history -------------------------------------------
         # td_lambda 0.9 per env step (~0.71 per turn): original runs
         # 2026-09-09, iter 0: td_lambda 1.0 + a search-consistency auxiliary
@@ -984,19 +1263,30 @@ def main_selfplay():
         #   trained on afterstates (the boards the strategy scores) instead of
         #   the board before the last die, and emits outcome logits
         #   (value_logits) instead of compressed signed tanh values
-        td_lambda=1.0,
+        # td_lambda=1.0,
+        # 2026-12-20, iter 0 (resume from ladder-run it102): td_lambda 0.9.
+        #   lambda 1.0 at 3e-4 fell to 0.24 vs it102 within 11 iterations
+        #   (the 2026-09 lambda=1 run was nearly frozen by bf16 rounding, so
+        #   it never tested lambda=1); lambda 0.9 at 3e-4 gave 0.64.
+        # td_lambda=0.9,
+        # 2026-12-20, it79 at 1e-4: td_lambda 0.7 (0.532 vs 0.9 over 1024
+        #   games, and 0.536 vs the 0.9 line's it179); 0.5 was no better
+        td_lambda=0.7,
         value_logits=True,
         load_checkpoint_path='checkpoints/selfplay_20260907_15:12:49_00100.pkl',
     )
+    # key=value command-line arguments override the settings above,
+    # e.g. max_num_iters=12 'learning_rate_schedule=[[0,3.0e-5]]'
+    config = Config(**{**config.model_dump(), **OmegaConf.to_container(OmegaConf.from_cli())})
     if jax.process_index() == 0:
         print(config)
 
     env = pgx.make(config.env_id)
 
 
+    # this is specific to backgammon
     utilities = jnp.array(config.outcome_utilities, dtype=jnp.float32)
 
-    # this is specific to backgammon
     def value_to_scalar(value):
         probs = jax.nn.softmax(value, axis=-1)
         return jnp.sum(probs * utilities, axis=-1)
@@ -1006,12 +1296,15 @@ def main_selfplay():
         target_dtype = jnp.float16
     elif config.model_dtype == "bfloat16":
         target_dtype = jnp.bfloat16
+    if target_dtype != jnp.float32:
+        set_mixed_precision_policy(target_dtype)
 
     def forward_fn(x, is_eval=False):
         net = AZNet(
             num_actions=env.num_actions,
             num_channels=config.num_channels,
             num_blocks=config.num_layers,
+            kernel_shape=BACKGAMMON_KERNEL_SHAPE,
             resnet_v2=config.resnet_v2,
             train_policy_network=config.train_policy_network,
             num_value_channels=config.num_value_channels,
@@ -1051,6 +1344,19 @@ def main_selfplay():
 
     selfplay = make_selfplay_fn(forward, value_to_scalar, env, config, strategy, AZNetEvaluatorWrapper)
     compute_loss_input = make_compute_loss_input_fn(reward_transform, config)
+    if config.expected_targets:
+        assert config.expected_targets % config.expected_targets_chunk == 0, \
+            "expected_targets must be a multiple of expected_targets_chunk"
+        expected_target_fn = make_expected_target_fn(
+            forward, env, config, strategy, AZNetEvaluatorWrapper, reward_transform)
+    if config.rollout_decisions:
+        assert config.rollout_screened % config.rollout_batch == 0, \
+            "rollout_screened must be a multiple of rollout_batch"
+        from examples.gnubg.gnubg_match import GnubgPool
+        rollout_fn = make_rollout_target_fn(forward, env, config, strategy, AZNetEvaluatorWrapper)
+        decisions_fn = make_decision_fn(env, config, strategy, AZNetEvaluatorWrapper)
+        rollout_buffer = RolloutBuffer(config.rollout_max_age)
+        gnubg_pool = GnubgPool(config.rollout_gnubg_workers, gnubg_scoring(config.outcome_utilities))
 
     loss_fn = make_loss_fn(forward, value_to_scalar, env, config)
     train = make_train_fn(optimizer, loss_fn)
@@ -1071,19 +1377,15 @@ def main_selfplay():
             checkpoint_data = pickle.load(f)
         if isinstance(checkpoint_data, dict) and "model" in checkpoint_data:
             model = checkpoint_data["model"]
+            ckpt_value_logits = checkpoint_data.get("config", {}).get("value_logits", False)
+            if ckpt_value_logits and not config.value_logits:
+                raise ValueError("checkpoint has a value_logits head; set value_logits=True")
         else:
             model = checkpoint_data
-
-    # Cast weights and batch norm state to target dtype if different from float32
-    if target_dtype != jnp.float32:
-        if jax.process_index() == 0:
-            print(f"Casting model parameters and state to {config.model_dtype}...")
-        def cast_floating_leaves(tree, dtype):
-            return jax.tree_util.tree_map(
-                lambda x: x.astype(dtype) if jnp.issubdtype(x.dtype, jnp.floating) else x,
-                tree
-            )
-        model = cast_floating_leaves(model, target_dtype)
+        # params and state are float32 (older checkpoints stored bfloat16)
+        params, model_state = jax.tree_util.tree_map(
+            lambda x: x.astype(jnp.float32) if jnp.issubdtype(x.dtype, jnp.floating) else x, model)
+        model = (squeeze_width1_conv_kernels(params), model_state)
 
     opt_state = optimizer.init(params=model[0])
 
@@ -1101,10 +1403,13 @@ def main_selfplay():
 
     start_time = datetime.datetime.now().astimezone() # use local host timezone
     start_time = start_time.strftime("%Y%m%d_%H:%M:%S")
+    checkpointer = Checkpointer(config.checkpoint_base_path, start_time,
+                                config.checkpoint_minutes, config.checkpoint_keep_recent)
 
     # Initialize logging dict
     iteration: int = 0
-    hours: float = 0.0
+    hours: float = 0.0  # time inside iterations (excludes evaluation)
+    loop_start = time.time()
     frames: int = 0
     log = {"iteration": iteration, "hours": hours, "frames": frames}
 
@@ -1129,6 +1434,7 @@ def main_selfplay():
             )
 
             # Evaluation
+            st_eval = time.time()
             rng_key, subkey = jax.random.split(rng_key)
             keys = jax.random.split(subkey, num_devices)
             model_config = NNConfig(model_params=model[0], model_state=model[1], micro_batch_size=config.micro_batch_size)
@@ -1142,46 +1448,44 @@ def main_selfplay():
             k = len(champion_pool)
             games_per_champ = R.shape[-1] // k
             R_by_champ = numpy.asarray(R).reshape(R.shape[0], k, games_per_champ)
+            # win rates are over decided games: games cut off at max_num_steps
+            # (draw_rate) come in duplicate pairs and would bias them below 0.5
+            decided_win_rate = lambda r: float((r > 0).sum() / max((r != 0).sum(), 1))
             champ_log = {
                 f"now": datetime.datetime.now().astimezone().strftime("%Y%m%d_%H:%M:%S"),
                 f"eval/vs_champions/avg_R": R.mean().item(),
-                f"eval/vs_champions/win_rate": ((R > 0).sum() / R.size).item(),
+                f"eval/vs_champions/win_rate": decided_win_rate(numpy.asarray(R)),
                 f"eval/vs_champions/draw_rate": ((R == 0).sum() / R.size).item(),
                 f"eval/vs_champions/lose_rate": ((R < 0).sum() / R.size).item(),
             }
             for pos in range(k):
                 R_c = R_by_champ[:, pos, :]
-                champ_log[f"eval/vs_champions/pos{pos}_win_rate"] = ((R_c > 0).sum() / R_c.size).item()
+                champ_log[f"eval/vs_champions/pos{pos}_win_rate"] = decided_win_rate(R_c)
                 champ_log[f"eval/champions/pos{pos}_iter"] = str(champion_tags[pos])
             log.update(champ_log)
+            log["eval/seconds"] = time.time() - st_eval
 
-            # Store checkpoints
-            if jax.process_index() == 0:
-                snapshot_iteration = SNAPSHOT_ITERS * (iteration // SNAPSHOT_ITERS)
-                ckpt_path = f"{config.checkpoint_base_path}_{start_time}_{snapshot_iteration:05d}.pkl"
-                os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
-                model_0, opt_state_0 = jax.tree_util.tree_map(lambda x: x[0], (model, opt_state))
-                with open(ckpt_path, "wb") as f:
-                    dic = {
-                        "config": config.model_dump(),
-                        "rng_key": rng_key,
-                        "model": jax.device_get(model_0),
-                        "opt_state": jax.device_get(opt_state_0),
-                        "iteration": iteration,
-                        "frames": frames,
-                        "hours": hours,
-                        "pgx.__version__": pgx.__version__,
-                        "env_id": env.id,
-                        "env_version": env.version,
-                    }
-                    pickle.dump(dic, f)
-                log['checkpoint_path'] = ckpt_path
+        final = iteration >= config.max_num_iters or bool(config.max_hours and (time.time() - loop_start) / SECONDS_PER_HOUR >= config.max_hours)
+        if jax.process_index() == 0 and iteration > 0 and checkpointer.due(final):
+            model_0, opt_state_0 = jax.tree_util.tree_map(lambda x: x[0], (model, opt_state))
+            log['checkpoint_path'] = checkpointer.save(iteration, {
+                "config": config.model_dump(),
+                "rng_key": rng_key,
+                "model": jax.device_get(model_0),
+                "opt_state": jax.device_get(opt_state_0),
+                "iteration": iteration,
+                "frames": frames,
+                "hours": hours,
+                "pgx.__version__": pgx.__version__,
+                "env_id": env.id,
+                "env_version": env.version,
+            })
 
         if jax.process_index() == 0:
             print(log)
             wandb.log(log)
 
-        if iteration >= config.max_num_iters:
+        if final:
             break
 
         iteration += 1
@@ -1215,12 +1519,53 @@ def main_selfplay():
             print('  shuffle make minibatches...')
         # Shuffle samples and make minibatches
         samples = jax.device_get(samples)  # (#devices, batch, max_num_steps, ...)
+        log["selfplay/seconds"] = time.time() - st
         frames += samples.obs.shape[0] * samples.obs.shape[1] * samples.obs.shape[2] * jax.process_count()
         samples = jax.tree_util.tree_map(lambda x: x.reshape((-1, *x.shape[3:])), samples)
+        if config.rollout_decisions:
+            if jax.process_index() == 0:
+                print('  rolling out flagged decisions...')
+            st_ro = time.time()
+            params_0 = jax.tree_util.tree_map(lambda x: x[0], model)
+            rng_key, ro_key = jax.random.split(rng_key)
+            log.update(rollout_buffer_step(
+                samples, NNConfig(model_params=params_0[0], model_state=params_0[1],
+                                  micro_batch_size=config.micro_batch_size),
+                ro_key, iteration, rollout_buffer, decisions_fn, rollout_fn, gnubg_pool, config))
+            log["rollout/seconds"] = time.time() - st_ro
+        if config.expected_targets:
+            # train only on sampled turn-end afterstates, with roll-averaged targets
+            if jax.process_index() == 0:
+                print('  computing expected targets...')
+            st_exp = time.time()
+            eligible = numpy.flatnonzero(samples.is_turn_end & samples.mask & ~samples.is_chance_node)
+            rng_key, pick_key, exp_key = jax.random.split(rng_key, 3)
+            pick = numpy.asarray(jax.random.choice(
+                pick_key, eligible, (config.expected_targets,), replace=eligible.size < config.expected_targets))
+            samples = jax.tree_util.tree_map(lambda x: x[pick], samples)
+            params_0 = jax.tree_util.tree_map(lambda x: x[0], model)
+            expected = expected_target_fn(
+                NNConfig(model_params=params_0[0], model_state=params_0[1], micro_batch_size=config.micro_batch_size),
+                jnp.asarray(samples.board), exp_key)
+            # a winning move's afterstate is the final board: keep its exact outcome target
+            value_tgt = numpy.where(samples.terminated[:, numpy.newaxis], samples.value_tgt,
+                                    numpy.asarray(expected).astype(samples.value_tgt.dtype))
+            samples = samples._replace(value_tgt=value_tgt)
+            samples = jax.tree_util.tree_map(
+                lambda x: numpy.concatenate([x] * config.expected_targets_epochs), samples)
+            log["expected_targets/seconds"] = time.time() - st_exp
+        local_training_batch_size = config.training_batch_size // jax.process_count()
+        if config.rollout_decisions and len(rollout_buffer):
+            # buffer rows make up rollout_mix of the training set, in whole minibatches
+            n_buf = int(samples.obs.shape[0] * config.rollout_mix / (1.0 - config.rollout_mix))
+            n_buf -= n_buf % local_training_batch_size
+            if n_buf:
+                rng_key, buf_key = jax.random.split(rng_key)
+                extra = rollout_buffer.samples(n_buf, buf_key, samples)
+                samples = jax.tree_util.tree_map(lambda a, b: numpy.concatenate([a, b]), samples, extra)
         rng_key, subkey = jax.random.split(rng_key)
         ixs = jax.random.permutation(subkey, jnp.arange(samples.obs.shape[0]))
         samples = jax.tree_util.tree_map(lambda x: x[ixs], samples)  # shuffle
-        local_training_batch_size = config.training_batch_size // jax.process_count()
         num_updates = samples.obs.shape[0] // local_training_batch_size
         minibatches = jax.tree_util.tree_map(
             lambda x: x.reshape((num_updates, num_devices, -1) + x.shape[1:]), samples
@@ -1229,17 +1574,19 @@ def main_selfplay():
         if jax.process_index() == 0:
             print('  starting training...')
         # Training
+        st_train = time.time()
         policy_losses, value_losses = [], []
         for i in range(num_updates):
             minibatch: Sample = jax.tree_util.tree_map(lambda x: x[i], minibatches)
             model, opt_state, policy_loss, value_loss = train(model, opt_state, minibatch)
             policy_losses.append(policy_loss.mean().item())
             value_losses.append(value_loss.mean().item())
+        log["train/seconds"] = time.time() - st_train
         policy_loss = sum(policy_losses) / len(policy_losses)
         value_loss = sum(value_losses) / len(value_losses)
 
         et = time.time()
-        hours += (et - st) / 3600
+        hours += (et - st) / SECONDS_PER_HOUR
         log.update(
             {
                 "train/policy_loss": policy_loss,

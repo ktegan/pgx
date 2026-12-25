@@ -22,6 +22,8 @@ import pgx
 from pgx.backgammon import (
     ACTION_MOVE_LENGTH,
     ACTION_TOTAL_LENGTH,
+    ALL_GAME_POSITIONS,
+    BOARD_DTYPE,
     BackgammonTwoPlyStrategy,
     OBSERVATION_SHAPE,
     SimpleBackgammonEvaluator,
@@ -32,6 +34,7 @@ from pgx.models.aznet import AZNet
 from examples.alphazero.train import (
     Config,
     NNConfig,
+    duplicate_dice,
     make_recurrent_fn,
     make_selfplay_fn,
     strategy_action_and_weights,
@@ -166,6 +169,7 @@ def test_td_lambda_targets_propagate_through_rolls_and_turns():
         is_chance_node=jnp.zeros((1, max_num_steps, B), dtype=jnp.bool_),
         value=jnp.tile(jnp.array([0.5, 0.3, 0.2, 0.1])[None, :, None, None], (1, 1, B, 1)),
         is_turn_end=jnp.zeros((1, max_num_steps, B), dtype=jnp.bool_),
+        board=jnp.zeros((1, max_num_steps, B, ALL_GAME_POSITIONS), dtype=BOARD_DTYPE),
     )
     sample = compute_loss_input(data)
     # v3 = r3 = 1.0
@@ -324,6 +328,7 @@ def _afterstate_game(value_logits_rows):
         is_chance_node=col([0, 0, 1, 0, 1, 0], jnp.bool_),
         value=jnp.asarray(value_logits_rows, jnp.float32)[None, :, None, :],
         is_turn_end=col([0, 1, 0, 1, 0, 1], jnp.bool_),
+        board=jnp.zeros((1, T, 1, ALL_GAME_POSITIONS), dtype=BOARD_DTYPE),
     )
 
 
@@ -361,6 +366,136 @@ def test_value_logits_requires_six_channels():
         Config(num_value_channels=1, value_logits=True)
 
 
+def test_width1_kernels_match_3x3_on_backgammon_boards():
+    """On (24, 1, C) boards a 3x3 kernel only applies its middle column, so the
+    squeezed (3, 1) checkpoint computes the same values."""
+    import haiku as hk
+    from pgx.models.aznet import BACKGAMMON_KERNEL_SHAPE, squeeze_width1_conv_kernels
+
+    def make(kernel):
+        def f(x, is_training):
+            return AZNet(num_actions=env.num_actions, num_channels=16, num_blocks=2, kernel_shape=kernel,
+                         train_policy_network=False, num_value_channels=6)(x, is_training=is_training, test_local_stats=False)
+        return hk.without_apply_rng(hk.transform_with_state(f))
+
+    x = jax.random.uniform(jax.random.PRNGKey(0), (8,) + OBSERVATION_SHAPE)
+    net3 = make(3)
+    params, state = net3.init(jax.random.PRNGKey(1), x, True)
+    (_, v3), _ = net3.apply(params, state, x, False)
+    (_, v1), _ = make(BACKGAMMON_KERNEL_SHAPE).apply(squeeze_width1_conv_kernels(params), state, x, False)
+    assert jnp.allclose(v3, v1, atol=1e-5)
+
+
+def test_mixed_precision_keeps_float32_weights_that_move_at_small_lr():
+    """bfloat16 compute with float32 params: a 3e-5 Adam step must change the
+    weights (in bfloat16 params such steps round away entirely)."""
+    import subprocess, sys, textwrap
+    # the policy is global per module class, so run it in a fresh process
+    code = textwrap.dedent('''
+        import jax, jax.numpy as jnp, haiku as hk, optax, pgx
+        from pgx.models.aznet import AZNet, set_mixed_precision_policy
+        set_mixed_precision_policy(jnp.bfloat16)
+        env = pgx.make("backgammon")
+        f = hk.without_apply_rng(hk.transform_with_state(lambda x: AZNet(
+            num_actions=env.num_actions, num_channels=16, num_blocks=2, kernel_shape=(3, 1),
+            train_policy_network=False, num_value_channels=6, value_tanh=False)(
+            x, is_training=True, test_local_stats=False)))
+        x = jax.random.uniform(jax.random.PRNGKey(0), (32, 24, 1, 12))
+        params, state = f.init(jax.random.PRNGKey(1), x)
+        tgt = jax.nn.softmax(jax.random.normal(jax.random.PRNGKey(2), (32, 6)))
+        loss = lambda p: optax.softmax_cross_entropy(f.apply(p, state, x)[0][1], tgt).mean()
+        opt = optax.adam(3e-5)
+        u, _ = opt.update(jax.grad(loss)(params), opt.init(params))
+        new = optax.apply_updates(params, u)
+        leaves = jax.tree_util.tree_leaves(params)
+        assert all(a.dtype == jnp.float32 for a in leaves)
+        moved = sum(float((a != b).mean()) for a, b in zip(leaves, jax.tree_util.tree_leaves(new))) / len(leaves)
+        assert f.apply(params, state, x)[0][1].dtype == jnp.float32
+        print("moved", moved)
+        assert moved > 0.9, moved
+    ''')
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+
+
+def test_high_temperature_passes_at_must_pass_nodes():
+    """At a node with no legal move every candidate is masked; any temperature
+    (including >= 1) must return the pass action, not a masked candidate."""
+    from examples.alphazero.train import strategy_action_and_weights
+    from pgx.backgammon import BackgammonFullTurnStrategy, NOOP_ACTION_IDX
+    B = 256
+    state = jax.vmap(env.init)(jax.random.split(jax.random.PRNGKey(1), B))
+
+    @jax.jit
+    def random_step(state, k):
+        k1, k2 = jax.random.split(k)
+        cl = state.get_chance_logits()
+        move = jax.random.categorical(k1, jnp.where(state.legal_action_mask, 0.0, -jnp.inf))
+        a = jnp.where(state.has_chance_logits(cl), jax.random.categorical(k1, cl), move)
+        return jax.vmap(env.step)(state, a, jax.random.split(k2, B))
+
+    found = []
+    for i in range(300):
+        state = random_step(state, jax.random.PRNGKey(100 + i))
+        lm = state.legal_action_mask
+        must_pass = (lm.sum(-1) == 1) & lm[:, NOOP_ACTION_IDX] & ~state.terminated
+        if must_pass.any():
+            found.append(jax.tree_util.tree_map(lambda x: x[must_pass], state))
+        if sum(f.current_player.shape[0] for f in found) >= 4:
+            break
+    st = jax.tree_util.tree_map(lambda *xs: jnp.concatenate(xs), *found)
+    for T in (0.1, 1.0, 3.0):
+        a, _, _, _ = strategy_action_and_weights(st, jax.random.PRNGKey(0), BackgammonFullTurnStrategy(env),
+                                                 SimpleBackgammonEvaluatorConfig(), SimpleBackgammonEvaluator, T)
+        assert (a == NOOP_ACTION_IDX).all(), (T, a)
+
+
+def test_checkpoints_to_delete_keeps_recent_and_one_per_day():
+    import datetime
+    from examples.checkpointing import checkpoints_to_delete
+    KEEP_RECENT = 3
+    day = datetime.datetime(2026, 12, 20, 9)
+    hour = datetime.timedelta(hours=1)
+    # three on day 1, two on day 2, then three more recent on day 3
+    times = [day, day + hour, day + 2 * hour,
+             day + 24 * hour, day + 25 * hour,
+             day + 48 * hour, day + 49 * hour, day + 50 * hour]
+    saved = [(f"c{i}", t) for i, t in enumerate(times)]
+    assert checkpoints_to_delete(saved, KEEP_RECENT) == ["c0", "c1", "c3"]
+    assert checkpoints_to_delete(saved[:KEEP_RECENT], KEEP_RECENT) == []
+
+
+def test_duplicate_dice_repeats_the_roll_sequence_whatever_the_moves():
+    """Two games sharing a key see the same dice even when they play different
+    moves; a game with another key sees different dice."""
+    env = pgx.make("backgammon")
+    num_games, num_steps = 3, 200
+    game_keys = jax.random.split(jax.random.PRNGKey(7), num_games - 1)
+    game_keys = jnp.concatenate([game_keys[:1], game_keys])  # games 0 and 1 share a key
+    state = jax.vmap(env.init)(game_keys)
+    rolls = jnp.zeros(num_games, dtype=jnp.int32)
+    step = jax.jit(jax.vmap(env.step))
+    seen = [[] for _ in range(num_games)]
+    key = jax.random.PRNGKey(0)
+    for _ in range(num_steps):
+        key, k_move, k_step = jax.random.split(key, 3)
+        # independent random legal moves per game
+        logits = jnp.where(state.legal_action_mask, 0.0, -jnp.inf)
+        action = jax.random.categorical(k_move, logits, axis=-1)
+        action, new_rolls = duplicate_dice(state, action, game_keys, rolls)
+        for g in range(num_games):
+            if new_rolls[g] > rolls[g] and not state.terminated[g]:
+                seen[g].append(int(action[g]) - ACTION_MOVE_LENGTH)
+        rolls = new_rolls
+        state = step(state, action, jax.random.split(k_step, num_games))
+    n = min(len(seen[0]), len(seen[1]))
+    assert n >= 5
+    assert seen[0][:n] == seen[1][:n]
+    assert state._board[0].tolist() != state._board[1].tolist()  # the games did diverge
+    m = min(n, len(seen[2]))
+    assert seen[0][:m] != seen[2][:m]
+
+
 def test_outcome_utilities_score_the_value_head():
     from examples.alphazero.eval import make_value_to_scalar
     from examples.alphazero.train import ONE_POINT_UTILITIES
@@ -372,3 +507,51 @@ def test_outcome_utilities_score_the_value_head():
     assert jnp.allclose(money(win_gammon), 2.0)
     assert jnp.allclose(one_point(win_gammon), one_point(win_single))
     assert jnp.allclose(one_point(win_single), 1.0)
+
+
+def test_rollout_targets_score_finished_games_and_share_dice():
+    import numpy
+    from pgx.backgammon import BackgammonFullTurnStrategy, BOARD_LENGTH, OFF_IDX, PLAYER_CHECKERS, START_POSITIONS
+    from examples.alphazero.train import AZNetEvaluator, make_rollout_target_fn
+
+    forward, (params, bn_state) = _tiny_model(train_policy=False, num_value_channels=6)
+    value_to_scalar = _value_to_scalar(6)
+
+    class Evaluator(AZNetEvaluator):
+        def __init__(self, config=None):
+            super().__init__(forward, value_to_scalar, config)
+
+    batch = 4
+    config = Config(num_value_channels=6, value_logits=True, train_policy_network=False,
+                    rollout_rounds=1, rollout_batch=batch)
+    rollout = make_rollout_target_fn(forward, env, config, BackgammonFullTurnStrategy(env), Evaluator)
+
+    # the mover's last checker is on its last point, the opponent (one checker off)
+    # cannot bear off next turn: the mover wins a single game on its reply
+    last_checker = jnp.zeros(ALL_GAME_POSITIONS, dtype=BOARD_DTYPE)
+    last_checker = last_checker.at[BOARD_LENGTH - 1].set(1).at[OFF_IDX].set(PLAYER_CHECKERS - 1)
+    last_checker = last_checker.at[12].set(-(PLAYER_CHECKERS - 1)).at[OFF_IDX + 1].set(-1)
+    start = jnp.array(START_POSITIONS, dtype=BOARD_DTYPE)
+    boards = jnp.stack([last_checker, last_checker, start, start])
+    keys = jax.random.split(jax.random.PRNGKey(0), batch)
+    keys = keys.at[3].set(keys[2])  # games 2 and 3 share their dice
+
+    out = numpy.asarray(rollout(NNConfig(model_params=params, model_state=bn_state), boards, keys))
+    single_win = numpy.array([0, 0, 1, 0, 0, 0], dtype=numpy.float32)
+    assert numpy.allclose(out.sum(axis=-1), 1.0, atol=1e-5)
+    assert numpy.allclose(out[0], single_win) and numpy.allclose(out[1], single_win), out[:2]
+    assert numpy.allclose(out[2], out[3]), "same board and dice must give the same rollout"
+
+
+def test_rollout_buffer_drops_entries_after_max_age():
+    import numpy
+    from examples.alphazero.train import RolloutBuffer
+
+    buf = RolloutBuffer(max_age=2)
+    boards = numpy.zeros((3, ALL_GAME_POSITIONS), dtype=numpy.int8)
+    targets = numpy.full((3, 6), 1.0 / 6, dtype=numpy.float32)
+    buf.add(boards, targets, iteration=1)
+    buf.add(boards[:2], targets[:2], iteration=2)
+    assert len(buf) == 5
+    buf.add(boards[:1], targets[:1], iteration=3)  # iteration 1's entries are now too old
+    assert len(buf) == 3

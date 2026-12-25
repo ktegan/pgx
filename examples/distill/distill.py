@@ -12,15 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import datetime
-from functools import partial
-from typing import NamedTuple
-import pickle
-import time
-import os
+"""Distill the hand-written heuristic (SimpleBackgammonEvaluator) into the
+selfplay network.  The network, its outputs and the checkpoint format match
+examples/alphazero/train.py, so a distill checkpoint is a valid
+load_checkpoint_path there and loads in eval.py.
 
-import wandb
-from pydantic import BaseModel, ConfigDict
+Data: heuristic full-turn self-play.  Value nodes are turn-end afterstates
+(the board after the mover's full move, from the mover's perspective), the
+same nodes train.py trains on.  Target: the heuristic's score of that board
+mapped to an outcome distribution [W3 W2 W1 L1 L2 L3] by a calibration table
+(the mean outcome of heuristic self-play games per score quantile bin); a
+game-winning afterstate gets its actual outcome."""
+
+import datetime
+import time
+from typing import List, NamedTuple
 
 import haiku as hk
 import jax
@@ -28,290 +34,223 @@ import jax.numpy as jnp
 import numpy
 import optax
 import pgx
-from pgx.backgammon import ACTION_TOTAL_LENGTH
-from pgx.experimental import auto_reset
-from pgx.models.aznet import AZNet
+from pydantic import BaseModel, ConfigDict
 
+from examples.alphazero.train import _afterstate_board, strategy_action_and_weights
+from examples.checkpointing import SECONDS_PER_HOUR, Checkpointer
+from pgx.backgammon import (
+    BackgammonFullTurnStrategy,
+    SimpleBackgammonEvaluator,
+    _make_observation,
+)
+from pgx.models.aznet import AZNet, BACKGAMMON_KERNEL_SHAPE, set_mixed_precision_policy
 
-SNAPSHOT_ITERS = 500
+OUTCOME_POINTS = jnp.array([3, 2, 1, -1, -2, -3])  # value channel order
+NUM_OUTCOMES = 6
 
 
 class Config(BaseModel):
     env_id: pgx.EnvId = "backgammon"
     seed: int = 0
-    max_num_iters: int = 8000
-    # network params
-    num_channels: int = 256   # aka filters
-    num_layers: int = 12      # aka residual blocks
+    max_num_iters: int = 3000
+    max_hours: float = 0.0  # > 0: also stop after this many hours of iterations
+    # network: the train.py selfplay network
+    num_channels: int = 256
+    num_layers: int = 12
     resnet_v2: bool = True
-    num_value_channels: int = 1
-    # selfplay/distill params
+    num_value_channels: int = NUM_OUTCOMES
+    value_logits: bool = True
+    train_policy_network: bool = False
+    model_dtype: str = "bfloat16"
+    # heuristic selfplay; each game moves at one temperature (heuristic equity
+    # units) drawn uniformly from move_temperatures
     selfplay_batch_size: int = 256
-    max_num_steps: int = 512
-    # training params
-    training_batch_size: int = 2048
-    learning_rate: float = 0.001
-    # evaluation config normalization/scaling
-    train_policy_network: bool = True      # do we want to train an alpha zero policy network
-    values_nodes_at_turn_end: bool = False   # when True we only train the value network on the last action of a turn
+    max_num_steps: int = 1024
+    move_temperatures: List[float] = [0.0, 0.05, 0.2]
+    # calibration of heuristic scores to outcome distributions
+    calibration_batches: int = 8
+    calibration_bins: int = 64
+    # training
+    training_batch_size: int = 1024
+    learning_rate: float = 1e-3
     checkpoint_base_path: str = "checkpoints/distill"
+    checkpoint_minutes: float = 60.0
+    checkpoint_keep_recent: int = 3
 
     model_config = ConfigDict(extra='forbid')
 
 
-class DistillSample(NamedTuple):
-    obs: jnp.ndarray
-    target_policy: jnp.ndarray
-    target_value: jnp.ndarray
-    is_chance_node: jnp.ndarray
-    is_value_node: jnp.ndarray
+class Rollout(NamedTuple):  # leaves (steps, batch, ...)
+    board: jnp.ndarray       # afterstate board, mover's perspective
+    score: jnp.ndarray       # heuristic score of board for the mover
+    turn_end: jnp.ndarray    # board is a turn-end afterstate of a live game
+    terminated: jnp.ndarray  # this move ended the game
+    mover: jnp.ndarray
+    rewards: jnp.ndarray     # (steps, batch, 2) rewards of this step
 
 
-def get_forward(env, config):
+def outcome_one_hot(points):
+    return (jnp.round(points)[..., jnp.newaxis] == OUTCOME_POINTS).astype(jnp.float32)
+
+
+def make_forward(env, config):
+    dtype = jnp.bfloat16 if config.model_dtype == "bfloat16" else jnp.float32
+    if dtype != jnp.float32:
+        set_mixed_precision_policy(dtype)
+
     def forward_fn(x, is_eval=False):
         net = AZNet(
             num_actions=env.num_actions,
             num_channels=config.num_channels,
             num_blocks=config.num_layers,
+            kernel_shape=BACKGAMMON_KERNEL_SHAPE,
             resnet_v2=config.resnet_v2,
             train_policy_network=config.train_policy_network,
             num_value_channels=config.num_value_channels,
+            value_tanh=not config.value_logits,
+            dtype=dtype,
         )
-        policy_out, value_out = net(x, is_training=not is_eval, test_local_stats=False)
-        return policy_out, value_out
+        return net(x, is_training=not is_eval, test_local_stats=False)
     return hk.without_apply_rng(hk.transform_with_state(forward_fn))
 
 
-def get_tanh_scale(scores):
-    return 1.0 / (jnp.std(scores) + 1e-5)
+def make_rollout_fn(env, config):
+    strategy = BackgammonFullTurnStrategy(env)
+    evaluator = SimpleBackgammonEvaluator()
+    temperatures = jnp.asarray(config.move_temperatures)
+    B = config.selfplay_batch_size
 
-
-def get_distill_fn(env, config, evaluator, strategy, target_transform_fn=None, rewards_transform_fn=None):
-
-    def step_fn(state, key) -> tuple:
-        key1, key2 = jax.random.split(key)
-
-        chance_logits = state.get_chance_logits()
-        is_chance_node = state.has_chance_logits(chance_logits)
-
-        # get value targets
-        raw_eval = evaluator.eval(state)  # shape [B]
-        if target_transform_fn is not None:
-            eval_transformed = target_transform_fn(raw_eval)
-        else:
-            eval_transformed = raw_eval[..., jnp.newaxis]
-
-        rewards_current = state.rewards[jnp.arange(state.rewards.shape[0]), state.current_player]
-        if rewards_transform_fn is not None:
-            rewards_transformed = rewards_transform_fn(rewards_current)
-        else:
-            rewards_transformed = rewards_current[..., jnp.newaxis]
-
-        value_target = jnp.where(state.terminated[..., jnp.newaxis], rewards_transformed, eval_transformed)
-
-        # get the next beset action
-        B = state.current_player.shape[0]
-        batched_eval_config = jax.tree_util.tree_map(
-            lambda x: jnp.repeat(jnp.expand_dims(x, 0), B, axis=0),
-            evaluator.get_config()
-        )
-        best_actions = strategy.get_next_action_batch(state, key1, batched_eval_config, evaluator.__class__)
-        chance_probs = jax.nn.softmax(chance_logits, axis=-1)
-
-        if config.train_policy_network:
-            # update the policy target to predict the next best action
-            policy_target = jax.nn.one_hot(best_actions, ACTION_TOTAL_LENGTH)
-            policy_target = jnp.where(
-                is_chance_node[:, jnp.newaxis],
-                chance_probs,
-                policy_target
-            )
-            action = jax.random.categorical(key2, jnp.log(policy_target + 1e-8), axis=-1)
-        else:
-            # we are not training a policy graph
-            policy_target = jnp.zeros((B, ACTION_TOTAL_LENGTH), dtype=jnp.float32)
-            chance_action = jax.random.categorical(key2, jnp.log(chance_probs + 1e-8), axis=-1)
-            # Choose best action directly without categorical sampling if it is not a chance node
-            action = jnp.where(is_chance_node, chance_action, best_actions)
-
-        step_keys = jax.random.split(key2, B)
-        next_state = jax.vmap(auto_reset(env.step, env.init))(state, action, step_keys)
-
-        if config.values_nodes_at_turn_end:
-            is_value_node = (state.current_player != next_state.current_player) | next_state.terminated
-        else:
-            is_value_node = jnp.ones(B, dtype=jnp.bool_)
-
-        return next_state, DistillSample(
-            obs=state.observation,
-            target_policy=policy_target,
-            target_value=value_target,
-            is_chance_node=is_chance_node,
-            is_value_node=is_value_node
+    def step_fn(carry, key):
+        state, temperature = carry
+        k_act, k_step = jax.random.split(key)
+        action, _, _, _ = strategy_action_and_weights(
+            state, k_act, strategy, evaluator.config, SimpleBackgammonEvaluator, temperature)
+        alive = ~state.terminated
+        is_chance = state.has_chance_logits(state.get_chance_logits())
+        board = _afterstate_board(state, action)
+        nxt = jax.vmap(env.step)(state, action, jax.random.split(k_step, B))
+        turn_end = alive & ~is_chance & ((nxt.current_player != state.current_player) | nxt.terminated)
+        return (nxt, temperature), Rollout(
+            board=board,
+            score=evaluator.eval(state.replace(_board=board)),
+            turn_end=turn_end,
+            terminated=nxt.terminated & alive,
+            mover=state.current_player,
+            rewards=jnp.where(alive[:, jnp.newaxis], nxt.rewards, 0.0),
         )
 
-    def distill_rollout(rng_key: jnp.ndarray) -> DistillSample:
-        batch_size = config.selfplay_batch_size // jax.device_count()
-        rng_key, sub_key = jax.random.split(rng_key)
-        keys = jax.random.split(sub_key, batch_size)
-        state = jax.vmap(env.init)(keys)
-
-        key_seq = jax.random.split(rng_key, config.max_num_steps)
-        _, data = jax.lax.scan(step_fn, state, key_seq)
+    @jax.jit
+    def rollout(key):
+        k_init, k_temp, k_steps = jax.random.split(key, 3)
+        state = jax.vmap(env.init)(jax.random.split(k_init, B))
+        temperature = temperatures[jax.random.randint(k_temp, (B,), 0, temperatures.shape[0])]
+        _, data = jax.lax.scan(step_fn, (state, temperature), jax.random.split(k_steps, config.max_num_steps))
         return data
-
-    return distill_rollout
-
-
-def get_loss_fn(forward, config):
-    def loss_fn(model_params, model_state, samples: DistillSample):
-        (logits, value), model_state = forward.apply(
-            model_params, model_state, samples.obs, is_eval=False
-        )
-
-        value_loss = optax.l2_loss(value, samples.target_value)
-        value_loss = jnp.where(samples.is_value_node[:, jnp.newaxis], value_loss, 0.0)
-        value_loss = jnp.mean(value_loss)
-
-        if config.train_policy_network:
-            policy_loss = optax.softmax_cross_entropy(logits, samples.target_policy)
-            policy_loss = jnp.where(samples.is_chance_node, 0.0, policy_loss)
-            policy_loss = jnp.mean(policy_loss)
-        else:
-            policy_loss = jnp.float32(0.0)
-
-        return value_loss + policy_loss, (model_state, policy_loss, value_loss)
-    return loss_fn
+    return rollout
 
 
-def get_train_fn(optimizer, loss_fn):
-    @partial(jax.pmap, axis_name="i")
-    def train(model, opt_state, data: DistillSample):
-        model_params, model_state = model
-        grads, (model_state, policy_loss, value_loss) = jax.grad(loss_fn, has_aux=True)(
-            model_params, model_state, data
-        )
-        grads = jax.lax.pmean(grads, axis_name="i")
-        updates, opt_state = optimizer.update(grads, opt_state)
-        model_params = optax.apply_updates(model_params, updates)
-        model = (model_params, model_state)
-        return model, opt_state, policy_loss, value_loss
-    return train
+def mover_outcomes(data: Rollout):
+    """(steps, batch) final points of each game for that step's mover, and
+    whether the game finished within the rollout."""
+    final = data.rewards.sum(axis=0)  # (batch, 2)
+    finished = data.terminated.any(axis=0)
+    points = numpy.take_along_axis(final[numpy.newaxis], data.mover[..., numpy.newaxis].astype(int), axis=-1)[..., 0]
+    return points, numpy.broadcast_to(finished, points.shape)
 
 
-def train_distill(env, config, evaluator, strategy, target_transform_fn=None, rewards_transform_fn=None):
-    if jax.process_index() == 0:
-        try:
-            wandb.init(project="pgx-distill", config=config.model_dump(), mode='offline')
-        except Exception:
-            pass
-    distill_rollout = get_distill_fn(env, config, evaluator, strategy, target_transform_fn, rewards_transform_fn)
-    distill_rollout_pmapped = jax.pmap(distill_rollout)
+def fit_calibration(scores, points, num_bins):
+    """Quantile bins of heuristic score -> (bin median scores, mean outcome distribution per bin)."""
+    edges = numpy.quantile(scores, numpy.linspace(0.0, 1.0, num_bins + 1))
+    bins = numpy.clip(numpy.searchsorted(edges, scores, side="right") - 1, 0, num_bins - 1)
+    onehot = numpy.asarray(outcome_one_hot(points))
+    centers = numpy.array([numpy.median(scores[bins == b]) for b in range(num_bins)])
+    dists = numpy.stack([onehot[bins == b].mean(axis=0) for b in range(num_bins)])
+    return centers, dists
 
-    forward = get_forward(env, config)
+
+def calibrated_targets(scores, centers, dists):
+    """Outcome distribution per score, piecewise linear between bin medians."""
+    return jnp.stack([jnp.interp(scores, centers, dists[:, k]) for k in range(dists.shape[1])], axis=-1)
+
+
+def train_distill(env, config):
+    forward = make_forward(env, config)
+    rollout = make_rollout_fn(env, config)
     optimizer = optax.adam(learning_rate=config.learning_rate)
-    loss_fn = get_loss_fn(forward, config)
-    train = get_train_fn(optimizer, loss_fn)
+    rng_key = jax.random.PRNGKey(config.seed)
 
-    devices = jax.local_devices()
-    num_devices = len(devices)
+    # calibration: heuristic score -> outcome distribution, from finished games
+    scores, points = [], []
+    for _ in range(config.calibration_batches):
+        rng_key, k = jax.random.split(rng_key)
+        data = jax.device_get(rollout(k))
+        p, finished = mover_outcomes(data)
+        keep = data.turn_end & ~data.terminated & finished
+        scores.append(data.score[keep])
+        points.append(p[keep])
+    centers, dists = fit_calibration(numpy.concatenate(scores), numpy.concatenate(points), config.calibration_bins)
+    centers, dists = jnp.asarray(centers), jnp.asarray(dists)
+    print("calibration: P(win) by score bin", numpy.round(numpy.asarray(dists[:, :3].sum(-1)), 2).tolist())
 
-    # Initialize model and opt_state
-    dummy_rng_key = jax.random.PRNGKey(config.seed)
-    dummy_state = jax.vmap(env.init)(jax.random.split(dummy_rng_key, 2))
-    dummy_input = dummy_state.observation
-    model = forward.init(dummy_rng_key, dummy_input)  # (params, state)
-    opt_state = optimizer.init(params=model[0])
+    def loss_fn(params, model_state, boards, targets):
+        obs = jax.vmap(_make_observation)(boards)
+        (_, value), model_state = forward.apply(params, model_state, obs, is_eval=False)
+        loss = optax.softmax_cross_entropy(value.astype(jnp.float32), targets).mean()
+        return loss, model_state
 
-    mesh = jax.sharding.Mesh(numpy.array(devices), ('x',))
-    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x',))
-    model, opt_state = jax.tree_util.tree_map(
-        lambda x: jax.device_put(jnp.stack([x] * num_devices), sharding),
-        (model, opt_state)
-    )
+    @jax.jit
+    def train_step(model, opt_state, boards, targets):
+        params, model_state = model
+        (loss, model_state), grads = jax.value_and_grad(loss_fn, has_aux=True)(params, model_state, boards, targets)
+        updates, opt_state = optimizer.update(grads, opt_state)
+        return (optax.apply_updates(params, updates), model_state), opt_state, loss
 
-    # Prepare checkpoint dir
-    if jax.process_index() == 0:
-        os.makedirs(os.path.dirname(config.checkpoint_base_path), exist_ok=True)
+    dummy = jax.vmap(env.init)(jax.random.split(jax.random.PRNGKey(0), 2)).observation
+    model = forward.init(jax.random.PRNGKey(config.seed), dummy)
+    opt_state = optimizer.init(model[0])
 
-    # Initialize logging dict
-    iteration: int = 0
-    hours: float = 0.0
-    frames: int = 0
-    log = 'starting distillation'
-
-    host_seed = config.seed + jax.process_index()
-    rng_key = jax.random.PRNGKey(host_seed)
-
-    start_time = datetime.datetime.now().astimezone()  # use local host timezone
-    start_time = start_time.strftime("%Y%m%d_%H:%M:%S")
-
+    start_time = datetime.datetime.now().astimezone().strftime("%Y%m%d_%H:%M:%S")
+    checkpointer = Checkpointer(config.checkpoint_base_path, start_time,
+                                config.checkpoint_minutes, config.checkpoint_keep_recent)
+    iteration, hours, frames = 0, 0.0, 0
     while True:
-        if jax.process_index() == 0:
-            print(log)
-            try:
-                wandb.log(log)
-            except Exception:
-                pass
-
-        if iteration >= config.max_num_iters:
-            break
-
         iteration += 1
-        log = {"iteration": iteration}
         st = time.time()
-
-        # Distill rollout to generate targets using SimpleBackgammonEvaluator
-        rng_key, subkey = jax.random.split(rng_key)
-        keys = jax.random.split(subkey, num_devices)
-        data: DistillSample = distill_rollout_pmapped(keys)
-
-
-        # Shuffle samples and make minibatches
-        samples = jax.device_get(data)  # (#devices, batch, max_num_steps, ...)
-        frames += samples.obs.shape[0] * samples.obs.shape[1] * samples.obs.shape[2] * jax.process_count()
-        samples = jax.tree_util.tree_map(lambda x: x.reshape((-1, *x.shape[3:])), samples)
-        rng_key, subkey = jax.random.split(rng_key)
-        ixs = jax.random.permutation(subkey, jnp.arange(samples.obs.shape[0]))
-        samples = jax.tree_util.tree_map(lambda x: x[ixs], samples)  # shuffle
-        local_training_batch_size = config.training_batch_size // jax.process_count()
-        num_updates = samples.obs.shape[0] // local_training_batch_size
-        minibatches = jax.tree_util.tree_map(
-            lambda x: x.reshape((num_updates, num_devices, -1) + x.shape[1:]), samples
-        )
-
-        # Distillation Updates
-        policy_losses, value_losses = [], []
-        for i in range(num_updates):
-            minibatch: DistillSample = jax.tree_util.tree_map(lambda x: x[i], minibatches)
-            model, opt_state, policy_loss, value_loss = train(model, opt_state, minibatch)
-            policy_losses.append(policy_loss.mean().item())
-            value_losses.append(value_loss.mean().item())
-        policy_loss = sum(policy_losses) / len(policy_losses)
-        value_loss = sum(value_losses) / len(value_losses)
-
-        et = time.time()
-        hours += (et - st) / 3600
-        log.update(
-            {
-                "distill/policy_loss": policy_loss,
-                "distill/value_loss": value_loss,
+        rng_key, k_roll, k_perm = jax.random.split(rng_key, 3)
+        data = jax.device_get(rollout(k_roll))
+        p, _ = mover_outcomes(data)
+        sel = data.turn_end
+        boards, score, won = data.board[sel], data.score[sel], data.terminated[sel]
+        targets = numpy.where(won[:, numpy.newaxis], numpy.asarray(outcome_one_hot(p[sel])),
+                              numpy.asarray(calibrated_targets(jnp.asarray(score), centers, dists)))
+        perm = numpy.asarray(jax.random.permutation(k_perm, boards.shape[0]))
+        n = boards.shape[0] // config.training_batch_size * config.training_batch_size
+        losses = []
+        for i in range(0, n, config.training_batch_size):
+            idx = perm[i:i + config.training_batch_size]
+            model, opt_state, loss = train_step(model, opt_state, jnp.asarray(boards[idx]), jnp.asarray(targets[idx]))
+            losses.append(float(loss))
+        hours += (time.time() - st) / SECONDS_PER_HOUR
+        frames += sel.sum()
+        # cross-entropy floor: the targets' own entropy
+        entropy = float(-(targets * numpy.log(numpy.clip(targets, 1e-12, None))).sum(-1).mean())
+        log = {"iteration": iteration, "distill/value_loss": sum(losses) / max(len(losses), 1),
+               "distill/target_entropy": entropy, "distill/samples": int(sel.sum()),
+               "distill/mean_target_pwin": float(targets[:, :3].sum(-1).mean()), "hours": hours}
+        final = iteration >= config.max_num_iters or bool(config.max_hours and hours >= config.max_hours)
+        if checkpointer.due(final):
+            log["checkpoint_path"] = checkpointer.save(iteration, {
+                "config": config.model_dump(),
+                "model": jax.device_get(model),
+                "opt_state": jax.device_get(opt_state),
+                "iteration": iteration,
+                "frames": int(frames),
                 "hours": hours,
-                "frames": frames,
-            }
-        )
-
-        # Save serialized results of the distilled neural network
-        if jax.process_index() == 0 and iteration % 10 == 0:
-            snapshot_iteration = SNAPSHOT_ITERS * (iteration // SNAPSHOT_ITERS)
-            ckpt_path = f'{config.checkpoint_base_path}_{start_time}_{snapshot_iteration:05d}.pkl'
-            model_0, opt_state_0 = jax.tree_util.tree_map(lambda x: x[0], (model, opt_state))
-            with open(ckpt_path, "wb") as f:
-                dic = {
-                    "config": config.model_dump(),
-                    "model": jax.device_get(model_0),
-                    "opt_state": jax.device_get(opt_state_0),
-                    "pgx.__version__": pgx.__version__,
-                }
-                pickle.dump(dic, f)
-            log['checkpoint_path'] = ckpt_path
+                "calibration": {"centers": numpy.asarray(centers), "dists": numpy.asarray(dists)},
+                "pgx.__version__": pgx.__version__,
+                "env_id": env.id,
+                "env_version": env.version,
+            })
+        print(log, flush=True)
+        if final:
+            return model

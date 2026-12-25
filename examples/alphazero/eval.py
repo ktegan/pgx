@@ -59,7 +59,7 @@ import numpy
 import pgx
 import pgx.core
 from pgx._src import struct
-from pgx.models.aznet import AZNet
+from pgx.models.aznet import AZNet, BACKGAMMON_KERNEL_SHAPE, squeeze_width1_conv_kernels
 from pgx.backgammon import (
     ALL_GAME_POSITIONS,
     NOOP_ACTION_IDX,
@@ -69,6 +69,7 @@ from pgx.backgammon import (
 )
 
 NEG = jnp.finfo(jnp.float32).min
+DRAW_SCORE = 0.5  # a game cut off at max_steps scores half a win
 
 
 @struct.dataclass
@@ -177,7 +178,7 @@ def load_model(path: str, env, dtype=jnp.bfloat16, utilities=None) -> Model:
             tree,
         )
 
-    params = cast(params)
+    params = cast(squeeze_width1_conv_kernels(params))
     bn_state = cast(bn_state)
 
     num_channels = int(cfg.get("num_channels", 256))
@@ -192,6 +193,7 @@ def load_model(path: str, env, dtype=jnp.bfloat16, utilities=None) -> Model:
             num_actions=env.num_actions,
             num_channels=num_channels,
             num_blocks=num_layers,
+            kernel_shape=BACKGAMMON_KERNEL_SHAPE,
             resnet_v2=resnet_v2,
             # only the value head is used for evaluation; a policy head is never
             # built so checkpoints without one also load
@@ -230,7 +232,7 @@ class EvalConfig:
         self.batch_size = batch_size    # games played in parallel per jitted chunk
         self.max_steps = max_steps      # games reaching this many steps count as draws
         self.eval_chunk = eval_chunk    # boards per forward pass (memory bound for 2ply)
-        self.strategy_micro_batch = 256  # skip-path chunk for the fullturn strategy
+        self.strategy_micro_batch = 128  # skip-path chunk for the fullturn strategy (128 measured fastest)
 
 
 def eval_equity(model, params, bn_state, obs, chunk: int):
@@ -359,7 +361,9 @@ def make_fullturn_choose_actions(env, model_a, model_b, cfg: EvalConfig):
     from pgx.backgammon import BackgammonFullTurnStrategy
 
     strategy = BackgammonFullTurnStrategy(env)
-    eval_cls = make_config_net_evaluator_cls(model_a)
+    # each side scores boards with its own network (architecture and value head)
+    eval_cls_a = make_config_net_evaluator_cls(model_a)
+    eval_cls_b = make_config_net_evaluator_cls(model_b)
     temperature = jnp.asarray(cfg.temperature)
 
     def choose_actions(state, key, params_a, bn_a, params_b, bn_b, pid_a):
@@ -369,9 +373,9 @@ def make_fullturn_choose_actions(env, model_a, model_b, cfg: EvalConfig):
         sconfig_b = ParamNNConfig(model_params=params_b, model_state=bn_b,
                                   micro_batch_size=cfg.strategy_micro_batch)
         action_a, _, _, _ = strategy_action_and_weights(
-            state, key1, strategy, sconfig_a, eval_cls, temperature)
+            state, key1, strategy, sconfig_a, eval_cls_a, temperature)
         action_b, _, _, _ = strategy_action_and_weights(
-            state, key1, strategy, sconfig_b, eval_cls, temperature)
+            state, key1, strategy, sconfig_b, eval_cls_b, temperature)
         action = jnp.where(state.current_player == pid_a, action_a, action_b)
         return action, key3
 
@@ -389,6 +393,8 @@ def make_chunk_fn(env, model_a, model_b, cfg: EvalConfig):
     if cache_key in _RUNNER_CACHE:
         return _RUNNER_CACHE[cache_key]
 
+    from examples.alphazero.train import duplicate_dice
+
     batch = cfg.batch_size
     if cfg.mode == "fullturn":
         choose_actions = make_fullturn_choose_actions(env, model_a, model_b, cfg)
@@ -397,25 +403,27 @@ def make_chunk_fn(env, model_a, model_b, cfg: EvalConfig):
 
     def chunk_fn(key, params_a, bn_a, params_b, bn_b, pid_a):
         key, init_key = jax.random.split(key)
-        state = jax.vmap(env.init)(jax.random.split(init_key, batch))
+        game_keys = jax.random.split(init_key, batch)
+        state = jax.vmap(env.init)(game_keys)
 
         def cond(carry):
-            _, state, _, i = carry
+            _, state, _, i, _ = carry
             return (~state.terminated.all()) & (i < cfg.max_steps)
 
         def body(carry):
-            key, state, rewards, i = carry
+            key, state, rewards, i, rolls = carry
             action, key = choose_actions(state, key, params_a, bn_a, params_b, bn_b, pid_a)
+            action, rolls = duplicate_dice(state, action, game_keys, rolls)
             key, step_key = jax.random.split(key)
             state = jax.vmap(env.step)(state, action, jax.random.split(step_key, batch))
             # backgammon has no intermediate rewards and terminated states are
             # stepped in place with zero rewards, so each game outcome is
             # accumulated exactly once
             rewards = rewards + state.rewards[:, pid_a]
-            return key, state, rewards, i + 1
+            return key, state, rewards, i + 1, rolls
 
-        _, state, rewards, _ = jax.lax.while_loop(
-            cond, body, (key, state, jnp.zeros(batch), jnp.int32(0))
+        _, state, rewards, _, _ = jax.lax.while_loop(
+            cond, body, (key, state, jnp.zeros(batch), jnp.int32(0), jnp.zeros(batch, dtype=jnp.int32))
         )
         return rewards, state.terminated
 
@@ -425,33 +433,41 @@ def make_chunk_fn(env, model_a, model_b, cfg: EvalConfig):
 
 
 def play_matchup(model_a, model_b, n_games, key, env, cfg: EvalConfig):
-    """Play n_games of model_a vs model_b.  Sides (player ids) are swapped every
-    chunk of games so neither model is tied to a player id.
+    """Play n_games of model_a vs model_b as duplicate games: each chunk of
+    deals (starting positions and dice sequences, see duplicate_dice) is
+    played twice with the sides (player ids) swapped, cancelling most of the
+    dice luck.
 
-    Games are played in chunks of min(cfg.batch_size, remaining games) so no
-    compute is spent on games whose result is discarded."""
-    rewards_a, terminated = [], []
+    Chunks hold min(cfg.batch_size, remaining deals) games so no compute is
+    spent on games whose result is discarded."""
+    assert n_games % env.num_players == 0, "duplicate games need one game per seat"
+    rewards_a, terminated, pair_scores = [], [], []
     batch = cfg.batch_size
     played = 0
     while played < n_games:
-        eff_batch = min(batch, n_games - played)
+        eff_batch = min(batch, (n_games - played) // env.num_players)
         if eff_batch != cfg.batch_size:
             chunk_cfg = EvalConfig(cfg.mode, cfg.temperature, eff_batch, cfg.max_steps,
                                    cfg.eval_chunk)
         else:
             chunk_cfg = cfg
         key, sub = jax.random.split(key)
-        # alternate which model owns player id 0 for symmetry; the chunk fn
-        # always returns the rewards of model_a (which owns player id pid_a)
-        pid_a = jnp.int32(0 if played % (2 * batch) == 0 else 1)
-        r, t = make_chunk_fn(env, model_a, model_b, chunk_cfg)(
-            sub, model_a.params, model_a.bn_state, model_b.params, model_b.bn_state, pid_a
-        )
-        rewards_a.append(numpy.asarray(r))
-        terminated.append(numpy.asarray(t))
-        played += eff_batch
+        # the same deals once per player id of model_a; the chunk fn always
+        # returns the rewards of model_a (which owns player id pid_a)
+        deal_scores = []
+        for pid_a in range(env.num_players):
+            r, t = make_chunk_fn(env, model_a, model_b, chunk_cfg)(
+                sub, model_a.params, model_a.bn_state, model_b.params, model_b.bn_state, jnp.int32(pid_a)
+            )
+            r, t = numpy.asarray(r), numpy.asarray(t)
+            rewards_a.append(r)
+            terminated.append(t)
+            deal_scores.append(numpy.where(t, (r > 0).astype(float), DRAW_SCORE))
+        pair_scores.append(numpy.mean(deal_scores, axis=0))
+        played += env.num_players * eff_batch
     rewards_a = numpy.concatenate(rewards_a)[:n_games]
     terminated = numpy.concatenate(terminated)[:n_games]
+    pair_scores = numpy.concatenate(pair_scores)
 
     return {
         "wins_a": int(((rewards_a > 0) & terminated).sum()),
@@ -459,6 +475,9 @@ def play_matchup(model_a, model_b, n_games, key, env, cfg: EvalConfig):
         "draws": int((~terminated).sum()),  # reached max_steps without terminating
         "points_a": float(rewards_a.sum()),
         "games": n_games,
+        # standard error of model_a's score from the spread of duplicate-pair
+        # scores, which the pairing makes smaller than the binomial one
+        "stderr": float(pair_scores.std(ddof=1) / math.sqrt(len(pair_scores))) if len(pair_scores) > 1 else 0.0,
     }
 
 
@@ -505,10 +524,6 @@ def aggregate_scores(active, results):
 def ranking_key(models, i, score, points):
     """Sort key: better models first (win rate, then points, then newer)."""
     return (-score[i], -points[i], -models[i].iteration)
-
-
-def win_rate_stderr(p, n):
-    return math.sqrt(max(p * (1.0 - p), 1e-9) / n) if n > 0 else 0.0
 
 
 def main():
@@ -633,7 +648,7 @@ def main():
             "draws": res["draws"],
             "games": res["games"],
             "best_win_rate": p,
-            "stderr": win_rate_stderr(p, res["games"]),
+            "stderr": res["stderr"],
             "best_points_per_game": res["points_a"] / res["games"],
         }
         print(
