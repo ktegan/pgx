@@ -22,8 +22,9 @@ import jax, jax.numpy as jnp, numpy as np
 
 from examples.alphazero.eval import EvalConfig, load_model, make_fullturn_choose_actions
 from examples.alphazero.train import MONEY_UTILITIES, ONE_POINT_UTILITIES
-from pgx.backgammon import (Backgammon, BAR_IDX, BOARD_LENGTH, HOME_BOARD_LENGTH, MAX_MOVES, DOUBLE_MOVES,
-                            NUM_DICE, SRC_BAR, SRC_BOARD_OFFSET, DICE_SIDES, ACTION_MOVE_LENGTH, _flip_board)
+from pgx.backgammon import (Backgammon, BAR_IDX, OFF_IDX, BOARD_LENGTH, HOME_BOARD_LENGTH, MAX_MOVES, DOUBLE_MOVES,
+                            NUM_DICE, PLAYER_CHECKERS, ALL_GAME_POSITIONS, SRC_BAR, SRC_BOARD_OFFSET, DICE_SIDES,
+                            ACTION_MOVE_LENGTH, _flip_board)
 
 WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker.py")
 SCORINGS = {"money": MONEY_UTILITIES, "1point": ONE_POINT_UTILITIES}
@@ -33,6 +34,7 @@ GNUBG_SIDE = BOARD_LENGTH + 1
 GNUBG_BAR = BOARD_LENGTH          # index of the bar within a side
 GNUBG_BAR_POINT = BOARD_LENGTH + 1  # move source for the bar
 GNUBG_OFF_POINT = 0               # move destination for bearing off
+GNUBG_FIRST_POINT = 1             # moves use 1-based points
 DIE_OFFSET = 1                    # gnubg dice are 1..6, pgx's 0..5
 
 # gnubg positionclass ids
@@ -46,6 +48,7 @@ BACKGAME_ANCHORS = 2         # anchors in the opponent's home board that make a 
 STRONG_BOARD_POINTS = 4      # made home-board points that make entering from the bar hard
 LOSS_THRESHOLDS = (0.02, 0.05)  # report the share of moves losing more than these
 MAX_CANDIDATES = 64          # pgx micro-action sequences tried per gnubg move
+REQUESTS_IN_FLIGHT = 64      # requests sent to a gnubg worker before reading its answers
 
 
 class Request(NamedTuple):
@@ -69,26 +72,38 @@ class GnubgPool:
         return [list(zip(v[::2], v[1::2])) for v in out]
 
     def grade(self, requests):
-        """-> list of (class, v_best, v_ours) per request."""
-        return [(int(c), vb, vo) for c, vb, vo in self.ask("G", requests, float)]
+        """-> list of (class, v_best, v_ours, gnubg's best move [(from, to), ...]) per request."""
+        out = []
+        for c, vb, vo, *m in self.ask("G", requests, float):
+            m = [int(x) for x in m]
+            out.append((int(c), vb, vo, list(zip(m[::2], m[1::2]))))
+        return out
+
+    def values(self, requests):
+        """requests with `before` = the board after a move (mover's orientation) -> the mover's values."""
+        return [v[0] for v in self.ask("V", requests, float)]
 
     def ask(self, cmd, requests, conv=int):
+        # rounds of at most REQUESTS_IN_FLIGHT per worker: with everything written up front, a
+        # worker blocked on a full stdout pipe stops reading stdin and both sides wait forever
         n = len(self.procs)
-        for i, r in enumerate(requests):
-            fields = [cmd, r.plies, r.d1, r.d2, *r.before, *(r.after if r.after is not None else [])]
-            self.procs[i % n].stdin.write(" ".join(map(str, fields)) + "\n")
-        for p in self.procs:
-            p.stdin.flush()
-        out = [None] * len(requests)
-        for i in range(len(requests)):  # each worker answers its requests in order
-            p = self.procs[i % n]
-            while True:
-                line = p.stdout.readline()
-                if not line:
-                    raise RuntimeError("gnubg worker exited")
-                if line.startswith("@@"):
-                    break
-            out[i] = [conv(x) for x in line.split()[1:]]
+        out = []
+        for start in range(0, len(requests), n * REQUESTS_IN_FLIGHT):
+            chunk = requests[start:start + n * REQUESTS_IN_FLIGHT]
+            for i, r in enumerate(chunk):
+                fields = [cmd, r.plies, r.d1, r.d2, *r.before, *(r.after if r.after is not None else [])]
+                self.procs[i % n].stdin.write(" ".join(map(str, fields)) + "\n")
+            for p in self.procs:
+                p.stdin.flush()
+            for i in range(len(chunk)):  # each worker answers its requests in order
+                p = self.procs[i % n]
+                while True:
+                    line = p.stdout.readline()
+                    if not line:
+                        raise RuntimeError("gnubg worker exited")
+                    if line.startswith("@@"):
+                        break
+                out.append([conv(x) for x in line.split()[1:]])
         return out
 
     def close(self):
@@ -103,6 +118,31 @@ def to_gnubg(board):
         if board[i] > 0: me[BOARD_LENGTH - 1 - i] = int(board[i])  # pgx idx i = mover's point 24 - i
         if board[i] < 0: opp[i] = int(-board[i])                   # = opponent's point i + 1
     me[GNUBG_BAR] = int(board[BAR_IDX]); opp[GNUBG_BAR] = int(-board[BAR_IDX + 1])
+    return opp + me
+
+
+def from_gnubg(b):
+    """gnubg board (opponent side, then mover side) -> pgx board in the mover's view."""
+    opp, me = b[:GNUBG_SIDE], b[GNUBG_SIDE:]
+    board = np.zeros(ALL_GAME_POSITIONS, np.int32)
+    for p in range(BOARD_LENGTH):
+        board[BOARD_LENGTH - 1 - p] += me[p]
+        board[p] -= opp[p]
+    board[BAR_IDX] = me[GNUBG_BAR]; board[BAR_IDX + 1] = -opp[GNUBG_BAR]
+    board[OFF_IDX] = PLAYER_CHECKERS - sum(me); board[OFF_IDX + 1] = -(PLAYER_CHECKERS - sum(opp))
+    return board
+
+
+def apply_gnubg_move(b, move):
+    """gnubg board before a move (opponent, mover) -> after it, same orientation."""
+    opp, me = list(b[:GNUBG_SIDE]), list(b[GNUBG_SIDE:])
+    for f, t in move:
+        me[f - GNUBG_FIRST_POINT] -= 1
+        if t > GNUBG_OFF_POINT:
+            me[t - GNUBG_FIRST_POINT] += 1
+            hit = BOARD_LENGTH - t  # the opponent's index of our point t
+            if opp[hit] == 1:
+                opp[hit] = 0; opp[GNUBG_BAR] += 1
     return opp + me
 
 
@@ -257,7 +297,7 @@ def main():
         else:
             raise RuntimeError("max steps reached")
         if to_grade:
-            for r, (c, vb, vo) in zip(to_grade, pool.grade(to_grade)):
+            for r, (c, vb, vo, _) in zip(to_grade, pool.grade(to_grade)):
                 graded.append((c, vb, vo, tags(r.before), r))
         n = min(args.batch, args.games - played)
         nn_wins += int((rewards[:n] > 0).sum())

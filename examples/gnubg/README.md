@@ -19,6 +19,16 @@ doubling cube.
     ONE_POINT=1 examples/gnubg/compare.sh CHECKPOINT OUT_DIR   # money and 1-point
     # env: GAMES=256 PLIES=2 SEED=0 WORKERS=4
 
+For tracking training, the fixed-position benchmark is cheaper and less noisy than games:
+every checkpoint moves in the same positions with the same dice, so differences are paired.
+
+    examples/gnubg/position_bench.py build GRADES_TSV POSITIONS_TSV   # once, from a --grade-out file
+    examples/gnubg/position_bench.py run CKPT POSITIONS_TSV OUT_TSV [--ref OTHER_OUT_TSV]
+
+On a laptop (RTX 3070, 4 gnubg workers, 2-ply) 7,017 positions take about a minute per checkpoint,
+with a paired standard error of about 4% of the loss per move.
+
+- `position_bench.py`: the fixed-position benchmark.
 - `gnubg_match.py`: the games and grading (`--scoring`, `--plies`, `--grade`, `--grade-out`).
 - `worker.py`: runs inside gnubg (`gnubg -q -t -p worker.py`), answering move and grading
   requests; `GNUBG_SCORING` selects the scoring.
