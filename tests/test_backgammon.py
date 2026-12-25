@@ -23,6 +23,7 @@ from pgx.backgammon import (
     BackgammonFullTurnStrategy,
     ACTION_CHANCE_LENGTH,
     ACTION_MOVE_LENGTH,
+    DICE_ROLL_LOGITS,
     ACTION_TOTAL_LENGTH,
     ALL_GAME_POSITIONS,
     BAR_ENCODE_SCALE,
@@ -1749,6 +1750,70 @@ def test_strategy_full_move():
             _run_strategy_test(strategy, cur_test, UnitTestEvaluator)
 
 
+def test_full_turn_details_best_board():
+    # best_board must be the board reached by playing the strategy's best
+    # micro-actions one at a time until the turn ends, or (when the coarse
+    # heuristic ties, which re-planning can break differently) a board of
+    # equal equity
+    BATCH_SIZE = 64
+    MAX_TURNS = 60          # enough for most games to reach bear-off
+    MIN_POSITIONS = 1000    # live positions checked across all turns
+    MAX_TIES = 0.02         # fraction of positions allowed to differ by a tie
+    TIE_ATOL = 1e-4         # float32 summation order differs between batch layouts
+    strategy = BackgammonFullTurnStrategy(env)
+    eval_cls = SimpleBackgammonEvaluator
+    batch_size = BATCH_SIZE
+    evaluator = eval_cls(eval_cls.get_default_config())
+    score = jax.jit(lambda b: _evaluate_boards(b[:, jnp.newaxis], jnp.ones(b.shape[:1] + (1,), bool),
+                                               evaluator, None, skip_unselected=False)[:, 0])
+    config = jax.tree_util.tree_map(lambda x: jnp.stack([x] * batch_size), eval_cls.get_default_config())
+    vstep = jax.jit(jax.vmap(env.step))
+    choose = jax.jit(lambda s, k: strategy.get_next_action_batch(s, k, config, eval_cls))
+    details = jax.jit(lambda s: strategy.full_turn_details(s, config, eval_cls).best_board)
+
+    def resolve_chance(s, key):
+        while s.has_chance_logits_recalc().any():
+            key, k1, k2 = jax.random.split(key, 3)
+            roll = jax.random.categorical(k1, DICE_ROLL_LOGITS, shape=(batch_size,))
+            chance = s.has_chance_logits_recalc() & ~s.terminated
+            act = jnp.where(chance, roll + ACTION_MOVE_LENGTH, 0)
+            nxt = vstep(s, act, jax.random.split(k2, batch_size))
+            s = jax.tree_util.tree_map(lambda a, b: jnp.where(
+                chance.reshape((-1,) + (1,) * (a.ndim - 1)), a, b), nxt, s)
+        return s, key
+
+    key = jax.random.PRNGKey(seed)
+    state = jax.vmap(env.init)(jax.random.split(key, batch_size))
+    checked = ties = 0
+    for _ in range(MAX_TURNS):
+        state, key = resolve_chance(state, key)
+        live = ~state.terminated
+        expected = details(state)
+        player = state.current_player
+        mover_board = state._board
+        while True:  # replay the turn micro-action by micro-action
+            key, k1, k2 = jax.random.split(key, 3)
+            action = choose(state, jax.random.split(k1, batch_size))
+            moving = (state.current_player == player) & ~state.terminated & ~state.has_chance_logits_recalc()
+            if not moving.any():
+                break
+            nxt = vstep(state, jnp.where(moving, action, 0), jax.random.split(k2, batch_size))
+            # the turn change flips the board; a winning step does not
+            after = jnp.where((nxt.current_player != player)[:, jnp.newaxis] & ~nxt.terminated[:, jnp.newaxis],
+                              jax.vmap(_flip_board)(nxt._board), nxt._board)
+            mover_board = jnp.where(moving[:, jnp.newaxis], after, mover_board)
+            state = jax.tree_util.tree_map(lambda a, b: jnp.where(
+                moving.reshape((-1,) + (1,) * (a.ndim - 1)), a, b), nxt, state)
+        differ = live & (expected != mover_board).any(axis=-1)
+        assert jnp.allclose(score(expected)[differ], score(mover_board)[differ], atol=TIE_ATOL)
+        checked += int(live.sum())
+        ties += int(differ.sum())
+        if state.terminated.all():
+            break
+    assert checked > MIN_POSITIONS
+    assert ties < MAX_TIES * checked
+
+
 def test_calc_win_score():
     # backgammon win by black
     back_gammon_board = jnp.zeros(28, dtype=BOARD_DTYPE)
@@ -2177,3 +2242,50 @@ def test_get_normal_or_chance_logits_batched():
     single = jax.tree_util.tree_map(lambda x: x[2], mixed_states)
     out3 = single.get_normal_or_chance_logits(logits[2], single.get_chance_logits())
     assert jnp.array_equal(out3, logits[2])
+
+
+def _mid_game_states(B, steps, seed):
+    """B random-play states that include doubles with 3+ dice still to play."""
+    from pgx.backgammon import NO_MOVE
+    key = jax.random.PRNGKey(seed)
+    state = jax.vmap(env.init)(jax.random.split(key, B))
+    for _ in range(steps):
+        key, k1, k2 = jax.random.split(key, 3)
+        logits = jnp.where(state.legal_action_mask, 0.0, jnp.float32(-jnp.inf))
+        action = jax.random.categorical(k1, logits, axis=-1)
+        state = jax.vmap(env.step)(state, action, jax.random.split(k2, B))
+    assert ((state._playable_dice != NO_MOVE).sum(-1) >= 3).any()
+    return state
+
+
+def test_full_turn_results_do_not_depend_on_batch_composition():
+    """Each game's full-turn result must be the same whether it is searched in
+    a batch of 24 or in batches of 8 (a micro-batched evaluation path used to
+    return wrong, run-dependent scores on CPU for the doubles stages)."""
+    state = _mid_game_states(24, 40, seed=5)
+    strat = BackgammonFullTurnStrategy(env)
+    cfg = SimpleBackgammonEvaluatorConfig()
+    run = jax.jit(lambda s: strat.get_next_action_and_equities_batch(s, jax.random.PRNGKey(0), cfg, SimpleBackgammonEvaluator))
+    a_all, e_all, _ = run(state)
+    parts = [run(jax.tree_util.tree_map(lambda x: x[i:i + 8], state)) for i in range(0, 24, 8)]
+    a_parts = jnp.concatenate([p[0] for p in parts])
+    e_parts = jnp.concatenate([p[1] for p in parts])
+    assert (a_all == a_parts).all()
+    assert jnp.allclose(e_all, e_parts, atol=1e-4)
+
+
+def test_full_turn_sparse_and_dense_evaluation_agree():
+    """Expensive evaluators only score the boards of the stage each game uses
+    (sparse path); the dense path scores everything.  Both must pick the same
+    actions with the same candidate equities."""
+    state = _mid_game_states(32, 30, seed=9)
+
+    class Expensive(SimpleBackgammonEvaluator):
+        expensive_evaluation = True
+
+    strat = BackgammonFullTurnStrategy(env)
+    cfg = SimpleBackgammonEvaluatorConfig()
+    a0, e0, i0 = strat.get_next_action_and_equities_batch(state, jax.random.PRNGKey(0), cfg, SimpleBackgammonEvaluator)
+    a1, e1, i1 = strat.get_next_action_and_equities_batch(state, jax.random.PRNGKey(0), cfg, Expensive)
+    assert (a0 == a1).all() and (i0 == i1).all()
+    assert jnp.allclose(e0, e1, atol=1e-4)

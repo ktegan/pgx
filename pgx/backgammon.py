@@ -1090,8 +1090,10 @@ def _calc_dancing_heuristic(board):
 
 def _flexibility_heuristic(board):
     """ This returns a negative number for points with more than 3 checkers (0.5, 1.5, 2.5, etc) """
-    my_penalty         = -jnp.sum(jnp.clip(0.5 + (board[..., :BOARD_LENGTH] - 4), 0, None), axis=-1)
-    opp_penalty        = -jnp.sum(jnp.clip(0.5 + (-board[..., :BOARD_LENGTH] - 4), 0, None), axis=-1)
+    # float32 before any arithmetic: XLA CPU miscomputes this pair of int8 reductions
+    points = board[..., :BOARD_LENGTH].astype(jnp.float32)
+    my_penalty         = -jnp.sum(jnp.clip(points - 3.5, 0, None), axis=-1)
+    opp_penalty        = -jnp.sum(jnp.clip(-points - 3.5, 0, None), axis=-1)
     return my_penalty, opp_penalty
 
 
@@ -1217,40 +1219,9 @@ def _evaluate_boards(boards: Array, mask: Array, evaluator, micro_batch_size: Op
         equities = flat_equities.reshape(orig_shape)
         return jnp.where(mask, equities, jnp.finfo(equities.dtype).min)
 
-    if micro_batch_size is not None and N > micro_batch_size:
-        num_micro_batches = (N + micro_batch_size - 1) // micro_batch_size
-        padded_N = num_micro_batches * micro_batch_size
-
-        padded_boards = jnp.pad(flat_boards, ((0, padded_N - N), (0, 0)))
-        batched_boards = padded_boards.reshape((num_micro_batches, micro_batch_size, ALL_GAME_POSITIONS))
-
-        indices = jnp.arange(num_micro_batches)
-
-        def eval_micro_batch(carry):
-            boards_batch, batch_idx = carry
-            obs = jax.vmap(_make_observation)(boards_batch)
-            dummy_state = State(_board=boards_batch, observation=obs)
-
-            start_idx = batch_idx * micro_batch_size
-            max_start = N - micro_batch_size
-            start_idx = jnp.minimum(start_idx, max_start)
-            start_idx = jnp.maximum(start_idx, 0)
-
-            def slice_leaf(leaf):
-                if leaf.ndim > 0 and leaf.shape[0] == N:
-                    return jax.lax.dynamic_slice_in_dim(leaf, start_idx, micro_batch_size, axis=0)
-                return leaf
-
-            sliced_config = jax.tree_util.tree_map(slice_leaf, evaluator.config)
-            temp_evaluator = evaluator.__class__(sliced_config)
-            return temp_evaluator.eval(dummy_state)
-
-        flat_equities_padded = jax.lax.map(eval_micro_batch, (batched_boards, indices))
-        flat_equities = flat_equities_padded.reshape(-1)[:N]
-    else:
-        obs = jax.vmap(_make_observation)(flat_boards)
-        dummy_state = State(_board=flat_boards, observation=obs)
-        flat_equities = evaluator.eval(dummy_state)
+    obs = jax.vmap(_make_observation)(flat_boards)
+    dummy_state = State(_board=flat_boards, observation=obs)
+    flat_equities = evaluator.eval(dummy_state)
 
     equities = flat_equities.reshape(orig_shape)
     return jnp.where(mask, equities, jnp.finfo(equities.dtype).min)
@@ -1307,15 +1278,23 @@ class BackgammonTwoPlyStrategy(core.Strategy):
         candidate_diffs: jnp.ndarray
         best_action_nd: jnp.ndarray
         candidate_equities: jnp.ndarray
+        best_board: jnp.ndarray  # board after the best full move (the unchanged board when none is legal)
 
     def __init__(self, env):
         self.env = env
 
-    def _evaluate_2ply_details(self, state: core.State, config, eval_cls) -> EvaluationDetails:
+    def _evaluate_2ply_details(self, state: core.State, config, eval_cls, details=None,
+                               active: Optional[Array] = None) -> EvaluationDetails:
+        """active (B,) bool: games whose 2-ply result is used.  Expensive
+        evaluators skip the boards of inactive games, whose best_action_nd and
+        candidate_equities are then meaningless."""
         assert state.current_player.ndim == 1, 'state must be a batched state (jax pytree)'
         B = state.current_player.shape[0]
 
-        details = jax.vmap(_arr_legal_action_mask_details)(state._board, state._playable_dice)
+        if details is None:
+            details = jax.vmap(_arr_legal_action_mask_details)(state._board, state._playable_dice)
+        if active is None:
+            active = jnp.ones((B,), dtype=jnp.bool_)
         one_move_legal_per_die = details.one_move_legal_per_die
         one_move_boards_per_die = details.one_move_boards_per_die
         two_move_legal_per_die = details.two_move_legal_per_die
@@ -1336,9 +1315,16 @@ class BackgammonTwoPlyStrategy(core.Strategy):
         eval_1ply = eval_cls(broad_config)
 
         micro_batch_size = getattr(config, "micro_batch_size", None)
+        top_k = int(getattr(config, "two_ply_top_k", 0) or 0)
+        has_two_moves_legal = two_move_legal_per_die.any(axis=(-2, -1))
+        has_one_move_legal = one_move_legal_per_die.any(axis=-1)
 
-        # 1. 1-move evaluation
-        one_move_equities = _evaluate_boards(one_move_boards_per_die, one_move_legal_per_die, eval_1ply, micro_batch_size) # shape: (B, 52)
+        # 1. 1-move evaluation: decides the move only when no 2-move sequence
+        # is legal, but ranks every candidate for the top-k beam
+        one_move_needed = active if top_k else active & ~has_two_moves_legal
+        one_move_equities = _evaluate_boards(
+            one_move_boards_per_die, one_move_legal_per_die & one_move_needed[:, jnp.newaxis],
+            eval_1ply, micro_batch_size, skip_unselected=True) # shape: (B, 52)
         best_one_move_action_idx = jnp.argmax(one_move_equities, axis=-1) # shape: (B,)
         best_one_move_action = candidate_action_indices[jnp.arange(B), best_one_move_action_idx]
 
@@ -1347,10 +1333,11 @@ class BackgammonTwoPlyStrategy(core.Strategy):
             candidate_diffs[:, jnp.newaxis, SRC_LENGTH:, :],           # (B, 1, 26, 28)
         ) # shape: (B, SRC_LENGTH, SRC_LENGTH, 28), die1 move i then die2 move j
 
-        legal_tr = two_move_legal_per_die[:, :SRC_LENGTH, SRC_LENGTH:]      # (B, 26, 26)
-        legal_bl = two_move_legal_per_die[:, SRC_LENGTH:, :SRC_LENGTH]      # (B, 26, 26)
+        # boards of inactive games are not evaluated (they score -inf)
+        active_2ply = (active & has_two_moves_legal)[:, jnp.newaxis, jnp.newaxis]
+        legal_tr = two_move_legal_per_die[:, :SRC_LENGTH, SRC_LENGTH:] & active_2ply  # (B, 26, 26)
+        legal_bl = two_move_legal_per_die[:, SRC_LENGTH:, :SRC_LENGTH] & active_2ply  # (B, 26, 26)
 
-        top_k = int(getattr(config, "two_ply_top_k", 0) or 0)
         if top_k:
             # beam: expand only the top_k first-move candidates by 1-ply equity
             k = min(top_k, 2 * SRC_LENGTH)
@@ -1374,10 +1361,12 @@ class BackgammonTwoPlyStrategy(core.Strategy):
             eval_2ply = eval_cls(config_2ply)
 
             topk_two_move_boards = _arr_make_new_boards(topk_boards[:, :, jnp.newaxis, :], sec_diffs)
-            topk_equities = _evaluate_boards(topk_two_move_boards, sec_legal, eval_2ply, micro_batch_size, skip_unselected=True)
+            topk_equities = _evaluate_boards(topk_two_move_boards, sec_legal & active_2ply, eval_2ply, micro_batch_size, skip_unselected=True)
 
             best_second_move_equity = jnp.full((B, 2 * SRC_LENGTH), jnp.finfo(one_move_equities.dtype).min)
             best_second_move_equity = best_second_move_equity.at[game_idx[:, jnp.newaxis], topk_idx].max(topk_equities.max(axis=-1))
+            best_two_move_board = topk_two_move_boards.reshape((B, -1, ALL_GAME_POSITIONS))[
+                game_idx, jnp.argmax(topk_equities.reshape((B, -1)), axis=-1)]
         else:
             if _config_is_batched(config):
                 config_2ply = core.broadcast_config(config, SRC_LENGTH * SRC_LENGTH)
@@ -1413,16 +1402,30 @@ class BackgammonTwoPlyStrategy(core.Strategy):
             )
 
             best_second_move_equity = jnp.max(two_move_equities, axis=-1)
+            # the board of the best sequence: TR for die1-first, BL (or the mirrored TR) for die2-first
+            best_flat = jnp.argmax(two_move_equities.reshape((B, -1)), axis=-1)
+            first, second = best_flat // (2 * SRC_LENGTH), best_flat % (2 * SRC_LENGTH)
+            b_idx = jnp.arange(B)
+            die1_first = first < SRC_LENGTH
+            i_tr = jnp.where(die1_first, first, second)
+            j_tr = jnp.where(die1_first, second - SRC_LENGTH, first - SRC_LENGTH)
+            a_bl, j_bl = first - SRC_LENGTH, second
+            use_bl = ~die1_first & ~mirror_legal[b_idx, jnp.clip(a_bl, 0, SRC_LENGTH - 1), jnp.clip(j_bl, 0, SRC_LENGTH - 1)]
+            best_two_move_board = jnp.where(
+                use_bl[:, jnp.newaxis],
+                boards_bl[b_idx, jnp.clip(a_bl, 0, SRC_LENGTH - 1), jnp.clip(j_bl, 0, SRC_LENGTH - 1)],
+                boards_tr[b_idx, jnp.clip(i_tr, 0, SRC_LENGTH - 1), jnp.clip(j_tr, 0, SRC_LENGTH - 1)])
 
         best_two_move_first_action_idx = jnp.argmax(best_second_move_equity, axis=-1) # shape: (B,)
         best_two_move_first_action = candidate_action_indices[jnp.arange(B), best_two_move_first_action_idx]
 
-        has_two_moves_legal = two_move_legal_per_die.any(axis=(-2, -1))
-        has_one_move_legal = one_move_legal_per_die.any(axis=-1)
-
         best_action_nd = jnp.select([has_two_moves_legal, has_one_move_legal],
                                     [best_two_move_first_action, best_one_move_action],
                                     default=NOOP_ACTION_IDX)
+        best_board = jnp.select(
+            [has_two_moves_legal[:, jnp.newaxis], has_one_move_legal[:, jnp.newaxis]],
+            [best_two_move_board, one_move_boards_per_die[jnp.arange(B), best_one_move_action_idx]],
+            default=state._board)
 
         # Determine the correct equity for each candidate action
         candidate_equities = jnp.where(
@@ -1446,7 +1449,8 @@ class BackgammonTwoPlyStrategy(core.Strategy):
             candidate_tgt=candidate_tgt,
             candidate_diffs=candidate_diffs,
             best_action_nd=best_action_nd,
-            candidate_equities=candidate_equities
+            candidate_equities=candidate_equities,
+            best_board=best_board,
         )
 
     def get_next_action_and_equities_batch(self, state: core.State, rng_key: Array, config, eval_cls) -> tuple:
@@ -1517,32 +1521,43 @@ class BackgammonFullTurnStrategy(core.Strategy):
             config = eval_config
         evaluator = eval_cls(config)
         micro_batch_size = getattr(eval_config, "micro_batch_size", None)
-        if micro_batch_size is None:
-            # cheap evaluators take the dense path; batch it so the full
-            # (B, limit) expansion is not materialized at once
-            micro_batch_size = 8192
         return _evaluate_boards(unique_boards, unique_legal, evaluator, micro_batch_size, skip_unselected=True)
+
+    @dataclass
+    class FullTurnDetails:
+        best_action: jnp.ndarray            # first micro-action of the best full move
+        candidate_equities: jnp.ndarray     # per first-move candidate: its best sequence's equity
+        candidate_action_indices: jnp.ndarray
+        best_board: jnp.ndarray             # board after the best full move, mover's perspective
 
     def get_next_action_and_equities_batch(self, state: core.State, _rng_key: Array, eval_config, eval_cls) -> tuple:
         """ this assumes that state is a jax pytree which has B states """
+        d = self.full_turn_details(state, eval_config, eval_cls)
+        return d.best_action, d.candidate_equities, d.candidate_action_indices
+
+    def full_turn_details(self, state: core.State, eval_config, eval_cls) -> "BackgammonFullTurnStrategy.FullTurnDetails":
+        """The full-turn search: the best first micro-action, the candidate
+        equities and the board after the best full move."""
         assert state.current_player.ndim == 1, 'state must be a batched state (jax pytree)'
         B = state.current_player.shape[0]
 
-        # 1. 2-Ply lookahead search details and non-double action
-        res_2ply = self.two_ply_strategy._evaluate_2ply_details(state, eval_config, eval_cls)
+        # Legal boards for every stage first (no evaluation), so that each
+        # game evaluates only the stage it uses: 4 moves for a double with 4
+        # playable moves, else 3, else the 2-ply search.
+        details = jax.vmap(_arr_legal_action_mask_details)(state._board, state._playable_dice)
 
         # For doubles, the die value is the same for all 4 moves.
-        double_die_value = res_2ply.sorted_dice[:, -1, jnp.newaxis] # shape: (B, 1)
+        double_die_value = details.sorted_dice[:, -1, jnp.newaxis] # shape: (B, 1)
         candidate_die = jnp.full((B, SRC_LENGTH), double_die_value, dtype=BOARD_DTYPE)
 
         # We only use the active double roll die (first SRC_LENGTH candidates)
         # Move 2 (COMBINATIONS_2_MOVES_D combinations)
-        boards_d = _arr_make_new_boards(res_2ply.one_move_boards_per_die[:, :SRC_LENGTH][:, :, jnp.newaxis, :], res_2ply.candidate_diffs[:, jnp.newaxis, :SRC_LENGTH, :])
+        boards_d = _arr_make_new_boards(details.one_move_boards_per_die[:, :SRC_LENGTH][:, :, jnp.newaxis, :], details.candidate_diffs[:, jnp.newaxis, :SRC_LENGTH, :])
 
         flat_boards_d = boards_d.reshape((B, self.COMBINATIONS_2_MOVES_D, ALL_GAME_POSITIONS))
 
         # We only consider actual legal Move 2s (no propagation)
-        two_move_legal_doubles = res_2ply.two_move_legal_per_die[:, :SRC_LENGTH, SRC_LENGTH:2*SRC_LENGTH]
+        two_move_legal_doubles = details.two_move_legal_per_die[:, :SRC_LENGTH, SRC_LENGTH:2*SRC_LENGTH]
         flat_legal_d = two_move_legal_doubles.reshape((B, self.COMBINATIONS_2_MOVES_D))
 
         first_move_idx_d = jnp.repeat(jnp.arange(SRC_LENGTH)[:, jnp.newaxis], SRC_LENGTH, axis=-1).flatten()
@@ -1556,74 +1571,62 @@ class BackgammonFullTurnStrategy(core.Strategy):
         # Move 3 propagation
         unique_boards_3, unique_legal_3, unique_first_move_3 = self._propagate_lookahead_step(
             unique_boards_2, unique_legal_2, unique_first_move_2,
-            res_2ply.candidate_diffs, candidate_die, res_2ply.candidate_tgt,
+            details.candidate_diffs, candidate_die, details.candidate_tgt,
             self.LIMIT_3_MOVES, self.COMBINATIONS_3_MOVES
         )
-
-        # Chunked evaluation for Move 3
-        move3_scores = self._evaluate_unique_boards(
-            unique_boards_3, unique_legal_3,
-            self.LIMIT_3_MOVES,
-            eval_config, eval_cls
-        )
-
-        # Find best 3-move action
-        best_3_idx = jnp.argmax(move3_scores, axis=-1)
-        best_3_first_move_idx = jax.vmap(lambda fm, idx: fm[idx])(unique_first_move_3, best_3_idx)
-        best_action_3 = res_2ply.candidate_action_indices[jnp.arange(B), best_3_first_move_idx]
 
         # Move 4 propagation
         unique_boards_4, unique_legal_4, unique_first_move_4 = self._propagate_lookahead_step(
             unique_boards_3, unique_legal_3, unique_first_move_3,
-            res_2ply.candidate_diffs, candidate_die, res_2ply.candidate_tgt,
+            details.candidate_diffs, candidate_die, details.candidate_tgt,
             self.LIMIT_4_MOVES, self.COMBINATIONS_4_MOVES
         )
 
-        # Chunked evaluation for Move 4
+        # Which stage decides each game.  For non-doubles the stage 3/4
+        # boards are not real sequences (sorted_dice[-3] < 1), so never used.
+        use_4 = (details.sorted_dice[:, -4] >= 1) & unique_legal_4.any(axis=-1)
+        use_3 = (details.sorted_dice[:, -3] >= 1) & unique_legal_3.any(axis=-1) & ~use_4
+        use_2ply = ~(use_3 | use_4)
+
+        res_2ply = self.two_ply_strategy._evaluate_2ply_details(
+            state, eval_config, eval_cls, details=details, active=use_2ply)
+
+        move3_scores = self._evaluate_unique_boards(
+            unique_boards_3, unique_legal_3 & use_3[:, jnp.newaxis],
+            self.LIMIT_3_MOVES,
+            eval_config, eval_cls
+        )
+        best_3_idx = jnp.argmax(move3_scores, axis=-1)
+        best_3_first_move_idx = jax.vmap(lambda fm, idx: fm[idx])(unique_first_move_3, best_3_idx)
+        best_action_3 = details.candidate_action_indices[jnp.arange(B), best_3_first_move_idx]
+
         move4_scores = self._evaluate_unique_boards(
-            unique_boards_4, unique_legal_4,
+            unique_boards_4, unique_legal_4 & use_4[:, jnp.newaxis],
             self.LIMIT_4_MOVES,
             eval_config, eval_cls
         )
 
-        # Find best double action
         best_4_idx = jnp.argmax(move4_scores, axis=-1)
         best_4_first_move_idx = jax.vmap(lambda fm, idx: fm[idx])(unique_first_move_4, best_4_idx)
-        best_action_4 = res_2ply.candidate_action_indices[jnp.arange(B), best_4_first_move_idx]
+        best_action_4 = details.candidate_action_indices[jnp.arange(B), best_4_first_move_idx]
 
-        # -------------------------------------------------------------
-        # Action Selection
-        # -------------------------------------------------------------
-        has_3_moves = (res_2ply.sorted_dice[:, -3] >= 1)
-        has_4_moves = (res_2ply.sorted_dice[:, -4] >= 1)
-        has_3_moves_legal = unique_legal_3.any(axis=-1)
-        has_4_moves_legal = unique_legal_4.any(axis=-1)
+        final_action = jnp.select([use_4, use_3], [best_action_4, best_action_3], default=res_2ply.best_action_nd)
 
-        final_action = jnp.select(
-            [has_4_moves & has_4_moves_legal, has_3_moves & has_3_moves_legal],
-            [best_action_4, best_action_3],
-            default=res_2ply.best_action_nd
-        )
-
-        # Compute equities for each of the candidate first actions for doubles
+        # equity of each first-move candidate: the best sequence starting with it
         batch_idx = jnp.arange(B)[:, jnp.newaxis]
-
-        move3_equities = jnp.full((B, 2 * SRC_LENGTH), jnp.finfo(move3_scores.dtype).min)
-        move3_equities = move3_equities.at[batch_idx, unique_first_move_3].max(move3_scores)
-
-        move4_equities = jnp.full((B, 2 * SRC_LENGTH), jnp.finfo(move4_scores.dtype).min)
-        move4_equities = move4_equities.at[batch_idx, unique_first_move_4].max(move4_scores)
-
-        double_equities = jnp.select(
-            [has_4_moves[:, jnp.newaxis] & has_4_moves_legal[:, jnp.newaxis], has_3_moves[:, jnp.newaxis] & has_3_moves_legal[:, jnp.newaxis]],
+        neg_inf = jnp.finfo(move3_scores.dtype).min
+        move3_equities = jnp.full((B, 2 * SRC_LENGTH), neg_inf).at[batch_idx, unique_first_move_3].max(move3_scores)
+        move4_equities = jnp.full((B, 2 * SRC_LENGTH), neg_inf).at[batch_idx, unique_first_move_4].max(move4_scores)
+        final_equities = jnp.select(
+            [use_4[:, jnp.newaxis], use_3[:, jnp.newaxis]],
             [move4_equities, move3_equities],
             default=res_2ply.candidate_equities
         )
 
-        final_equities = jnp.where(
-            has_3_moves[:, jnp.newaxis],
-            double_equities,
-            res_2ply.candidate_equities
-        )
-
-        return final_action, final_equities, res_2ply.candidate_action_indices
+        best_board = jnp.select(
+            [use_4[:, jnp.newaxis], use_3[:, jnp.newaxis]],
+            [unique_boards_4[jnp.arange(B), best_4_idx], unique_boards_3[jnp.arange(B), best_3_idx]],
+            default=res_2ply.best_board)
+        return BackgammonFullTurnStrategy.FullTurnDetails(
+            best_action=final_action, candidate_equities=final_equities,
+            candidate_action_indices=res_2ply.candidate_action_indices, best_board=best_board)

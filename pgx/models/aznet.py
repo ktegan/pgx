@@ -110,3 +110,29 @@ class AZNet(hk.Module):
             v = jnp.tanh(v)
 
         return logits, v
+
+
+# Backgammon boards are (24, 1, C): with SAME padding a 3x3 kernel only ever
+# applies its middle column, so (3, 1) kernels compute the same function at a
+# third of the cost.
+BACKGAMMON_KERNEL_SHAPE = (3, 1)
+
+
+def squeeze_width1_conv_kernels(params):
+    """Convert 3x3 conv kernels (checkpoints trained before the switch) to the
+    equivalent (3, 1) kernels by keeping the middle column."""
+    return jax.tree_util.tree_map(
+        lambda w: w[:, 1:2] if w.ndim == 4 and w.shape[1] == 3 else w, params)
+
+
+def set_mixed_precision_policy(compute_dtype):
+    """float32 params and state with compute in compute_dtype (BatchNorm in
+    float32).  Training needs float32 master weights: small Adam updates
+    round away entirely in bfloat16 params."""
+    import jmp
+    f32 = jnp.float32
+    low = jmp.Policy(param_dtype=f32, compute_dtype=compute_dtype, output_dtype=compute_dtype)
+    hk.mixed_precision.set_policy(AZNet, jmp.Policy(param_dtype=f32, compute_dtype=compute_dtype, output_dtype=f32))
+    hk.mixed_precision.set_policy(hk.Conv2D, low)
+    hk.mixed_precision.set_policy(hk.Linear, low)
+    hk.mixed_precision.set_policy(hk.BatchNorm, jmp.Policy(param_dtype=f32, compute_dtype=f32, output_dtype=compute_dtype))
